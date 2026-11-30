@@ -692,6 +692,7 @@
 
 		CImageShape.prototype.recalculateLocalTransform = CShape.prototype.recalculateLocalTransform;
 		CImageShape.prototype.hit = CShape.prototype.hit;
+		CImageShape.prototype.hitInRect = CShape.prototype.hitInRect;
 
 		CImageShape.prototype.changeLine = function (line) {
 			if (this.recalcInfo.recalculatePen) {

@@ -972,6 +972,13 @@
 		return false;
 	};
 
+	asc_docs_api.prototype._getPdfLoadEventCallbacks = function(name)
+	{
+		const internal = this.internalEvents[name];
+		const callbacks = internal ? Object.keys(internal).map(key => internal[key]) : [];
+		return callbacks.concat(_callbacks[name] || []);
+	};
+
 	asc_docs_api.prototype.getEditorErrorInfo = function()
 	{
 		let logicDocument = this.private_GetLogicDocument();

@@ -264,18 +264,10 @@
 			var fonts = [];
 			this.extendFonts(fonts);
 
-			this.CallbackObj._this = _this;
-			this.CallbackObj._callback = _callback;
-
+			// Each request keeps its own callback: a later request must not replace a pending one.
 			var _editor = window["Asc"]["editor"] ? window["Asc"]["editor"] : window.editor;
 			_editor.asyncMethodCallback = function() {
-
-				var _t = AscFonts.FontPickerByCharacter.CallbackObj;
-				_t._callback.call(_t._this);
-
-				_t._this = null;
-				_t._callback = null;
-
+				_callback.call(_this);
 			};
 
 			AscCommon.g_font_loader.LoadDocumentFonts2(fonts);
@@ -321,18 +313,10 @@
 				return false;
 			}
 
-			this.CallbackObj._this = _this;
-			this.CallbackObj._callback = _callback;
-
+			// Each request keeps its own callback: a later request must not replace a pending one.
 			var _editor = window["Asc"]["editor"] ? window["Asc"]["editor"] : window.editor;
 			_editor.asyncMethodCallback = function() {
-
-				var _t = AscFonts.FontPickerByCharacter.CallbackObj;
-				_t._callback.call(_t._this);
-
-				_t._this = null;
-				_t._callback = null;
-
+				_callback.call(_this);
 			};
 
 			AscCommon.g_font_loader.LoadDocumentFonts2(fonts);

@@ -4577,6 +4577,28 @@ CT_pivotTableDefinition.prototype.getPivotTableButtons = function (range, button
  * @property {number} rowItemIndex
  * @property {number} colItemIndex
  */
+function isEmptyPivotAxis(fields, items) {
+	if (!fields || fields.length === 0 || !items || items.length === 0) {
+		return false;
+	}
+	if (items.length === 1) {
+		const item = items[0];
+		if (item.t === Asc.c_oAscItemType.Data && item.getR() === 0 && item.i === 0 && item.x.length === 0) {
+			return true;
+		}
+	}
+	if (fields.length > 1 && fields[0].asc_getIndex() === st_VALUES) {
+		for (let i = 0; i < items.length; ++i) {
+			const item = items[i];
+			if (item.t !== Asc.c_oAscItemType.Data || item.getR() !== 0 || item.x.length > 1) {
+				return false;
+			}
+		}
+		return true;
+	}
+	return false;
+}
+
 /**
  * Returns the rowItems and colItems indexes in the pivot table for the active cell (row, column)
  * @param {number} row cell's row in editor
@@ -4608,11 +4630,15 @@ CT_pivotTableDefinition.prototype.getDataFieldIndexByCell = function (row, col, 
 	if (dataFields) {
 		let indexes = this.getItemsIndexesByActiveCell(row, col);
 		if (indexes !== null) {
-			if (!rowItems || !colItems) {
+			if (!rowItems || !colItems ||
+				isEmptyPivotAxis(this.asc_getRowFields(), rowItems) || isEmptyPivotAxis(this.asc_getColumnFields(), colItems)) {
 				return null;
 			}
 			let rowItem = rowItems[indexes.rowItemIndex];
 			let colItem = colItems[indexes.colItemIndex];
+			if (!rowItem || !colItem) {
+				return null;
+			}
 			let dataIndex = Math.max(rowItem.i, colItem.i);
 			if (dataIndex < dataFields.length && rowItem.t !== Asc.c_oAscItemType.Blank && colItem.t !== Asc.c_oAscItemType.Blank) {
 				return dataIndex;
@@ -4621,9 +4647,9 @@ CT_pivotTableDefinition.prototype.getDataFieldIndexByCell = function (row, col, 
 			let cellLayout = layout.getHeaderCellLayoutExceptValue();
 			if (cellLayout && cellLayout.t === Asc.c_oAscItemType.Grand) {
 				return cellLayout.i;
-			} else if (layout.rows && layout.type === Asc.PivotLayoutType.rowField && layout.rows[layout.rows.length - 1].fld === AscCommonExcel.st_VALUES) {
+			} else if (layout.rows && layout.rows.length > 0 && layout.type === Asc.PivotLayoutType.rowField && layout.rows[layout.rows.length - 1].fld === AscCommonExcel.st_VALUES) {
 				return layout.rows[layout.rows.length - 1].i;
-			} else if (layout.cols && layout.type === Asc.PivotLayoutType.colField && layout.cols[layout.cols.length - 1].fld === AscCommonExcel.st_VALUES) {
+			} else if (layout.cols && layout.cols.length > 0 && layout.type === Asc.PivotLayoutType.colField && layout.cols[layout.cols.length - 1].fld === AscCommonExcel.st_VALUES) {
 				return layout.cols[layout.cols.length - 1].i;
 			} else if (dataFields.length === 1 && layout.type === Asc.PivotLayoutType.headerData) {
 				return 0;
@@ -5536,6 +5562,8 @@ CT_pivotTableDefinition.prototype._updateRowColItemsRecursivelyElem = function(o
 	let parentI = options.parentI;
 	let sd = options.sd;
 	const isTabular = isCol || !parentPivotField.outline;
+	const isLeadingValues = index === 0 && !parentI && st_VALUES === fields[index].x && index < fields.length - 1;
+	const itemsLengthBefore = items.length;
 	const newX = new CT_X();
 	newX.v = indexItem;
 	let newParentI;
@@ -5566,6 +5594,10 @@ CT_pivotTableDefinition.prototype._updateRowColItemsRecursivelyElem = function(o
 		indexValues: indexValues,
 		showAll: showAll
 	});
+	if (isLeadingValues && items.length === itemsLengthBefore + 1 && items[itemsLengthBefore].x.length === 1) {
+		items.length = itemsLengthBefore;
+		return;
+	}
 	var subtotals;
 	var subtotalTop = true;
 	var x = fields[index].x;
@@ -7771,9 +7803,16 @@ CT_pivotTableDefinition.prototype.getLayoutByCellData = function(row, col, rowFi
 	let colOffset = rowFieldsOffset && rowFieldsOffset[col - colHeader];
 	let type = null, fld = null;
 	if (rowDataStart <= row && row <= rowDataEnd && colDataStart <= col && col <= colDataEnd) {
+		if (isEmptyPivotAxis(rowFields, rowItems) || isEmptyPivotAxis(colFields, colItems) ||
+			(rowFields && (!rows || !rows.length)) || (colFields && (!cols || !cols.length))) {
+			return new PivotLayout();
+		}
 		type = PivotLayoutType.cell;
 		fld = this.getDataFieldFldByCell(row, col);
-	} else if (rowHeader <= row && row < rowDataStart && colDataStart <= col && col <= colDataEnd && cols) {
+	} else if (rowHeader <= row && row < rowDataStart && colDataStart <= col && col <= colDataEnd && colFields) {
+		if (isEmptyPivotAxis(colFields, colItems) || !cols || !cols.length) {
+			return new PivotLayout();
+		}
 		type = PivotLayoutType.colField;
 		cols = cols.slice(0, rowOffset);
 		if (cols.length > 0) {
@@ -7781,7 +7820,10 @@ CT_pivotTableDefinition.prototype.getLayoutByCellData = function(row, col, rowFi
 				fld = cols[cols.length - 1].fld;
 			}
 		}
-	} else if (rowDataStart <= row && row <= rowDataEnd && colHeader <= col && col < colDataStart && rows) {
+	} else if (rowDataStart <= row && row <= rowDataEnd && colHeader <= col && col < colDataStart && rowFields) {
+		if (isEmptyPivotAxis(rowFields, rowItems) || !rows || !rows.length) {
+			return new PivotLayout();
+		}
 		type = PivotLayoutType.rowField;
 		if (undefined !== colOffset) {
 			rows = rows.slice(0, colOffset + 1);
@@ -8417,6 +8459,9 @@ CT_pivotTableDefinition.prototype.getCellByGetPivotDataParams = function(params)
 	const dataFields = this.asc_getDataFields();
 	const rowFields = this.asc_getRowFields();
 	const colFields = this.asc_getColumnFields();
+	if (isEmptyPivotAxis(rowFields, this.getRowItems()) || isEmptyPivotAxis(colFields, this.getColItems())) {
+		return null;
+	}
 	const r = pivotRange.r1 + this.location.firstDataRow;
 	const c = pivotRange.c1 + this.location.firstDataCol;
 	if (dataFields && dataFields.length > 0) {
@@ -8574,11 +8619,20 @@ CT_pivotTableDefinition.prototype.getGetPivotParamsByActiveCell = function(activ
 	const pivotFields = this.asc_getPivotFields();
 	const cacheFields = this.asc_getCacheFields();
 	const indexes = this.getItemsIndexesByActiveCell(row, col);
-	if (!rowItems || !colItems) {
+	if (!indexes || !rowItems || !colItems || !dataFields) {
 		return null;
 	}
-	const dataIndex = Math.max(rowItems[indexes.rowItemIndex].i, colItems[indexes.colItemIndex].i);
-	const dataFieldName = dataFields.length === 1 ? cacheFields[dataFields[dataIndex].fld].asc_getName() : dataFields[dataIndex].asc_getName();
+	const rowItem = rowItems[indexes.rowItemIndex];
+	const colItem = colItems[indexes.colItemIndex];
+	if (!rowItem || !colItem) {
+		return null;
+	}
+	const dataIndex = Math.max(rowItem.i, colItem.i);
+	const dataField = dataFields[dataIndex];
+	if (!dataField) {
+		return null;
+	}
+	const dataFieldName = dataFields.length === 1 ? cacheFields[dataField.fld].asc_getName() : dataField.asc_getName();
 	const itemMapArray = this.getNoFilterItemFieldsMapArray(indexes.rowItemIndex, indexes.colItemIndex);
 	if (!itemMapArray){
 		return null;
@@ -8895,12 +8949,15 @@ CT_pivotTableDefinition.prototype.getNoFilterItemFieldsMapArray = function(rowIt
 	}
 	const rowFields = this.asc_getRowFields();
 	const colFields = this.asc_getColumnFields();
-	const searchRowItem = rowItems && rowItems[rowItemIndex];
-	const searchColItem = colItems && colItems[colItemIndex];
+	const searchRowItem = rowItems[rowItemIndex];
+	const searchColItem = colItems[colItemIndex];
+	if (!searchRowItem || !searchColItem || isEmptyPivotAxis(rowFields, rowItems) || isEmptyPivotAxis(colFields, colItems)) {
+		return null;
+	}
 	const pivotFields = this.asc_getPivotFields();
 	const result = [];
 	//Insert blank lines settings
-	if ((searchRowItem && searchRowItem.t === Asc.c_oAscItemType.Blank) || (searchColItem && searchColItem.t === Asc.c_oAscItemType.Blank)) {
+	if (searchRowItem.t === Asc.c_oAscItemType.Blank || searchColItem.t === Asc.c_oAscItemType.Blank) {
 		return null;
 	}
 	function getRowColFieldsMap(searchItemIndex, rowColFields, items) {
@@ -8926,10 +8983,10 @@ CT_pivotTableDefinition.prototype.getNoFilterItemFieldsMapArray = function(rowIt
 			}
 		}
 	}
-	if (searchColItem && searchColItem.t !== Asc.c_oAscItemType.Grand) {
+	if (searchColItem.t !== Asc.c_oAscItemType.Grand) {
 		getRowColFieldsMap(colItemIndex, colFields, colItems);
 	}
-	if (searchRowItem && searchRowItem.t !== Asc.c_oAscItemType.Grand) {
+	if (searchRowItem.t !== Asc.c_oAscItemType.Grand) {
 		getRowColFieldsMap(rowItemIndex, rowFields, rowItems);
 	}
 	return result;
@@ -9064,19 +9121,26 @@ CT_pivotTableDefinition.prototype.showDetailsHeaderByCell = function(api, row, c
 };
 
 CT_pivotTableDefinition.prototype.asc_canShowDetails = function(row, col) {
-	let indexes = this.getItemsIndexesByActiveCell(row, col);
+	if (!this.contains(col, row)) {
+		return false;
+	}
+	const indexes = this.getItemsIndexesByActiveCell(row, col);
 	if (indexes === null) {
 		return false;
 	}
-	let rowItem = this.getRowItems() && this.getRowItems()[indexes.rowItemIndex];
-	let colItem = this.getColItems() && this.getRowItems()[indexes.colItemIndex];
-	if (rowItem === null && colItem === null) {
+	const rowItems = this.getRowItems();
+	const colItems = this.getColItems();
+	if (!rowItems || !colItems ||
+		isEmptyPivotAxis(this.asc_getRowFields(), rowItems) || isEmptyPivotAxis(this.asc_getColumnFields(), colItems)) {
 		return false;
 	}
-	if ((rowItem && rowItem.t === Asc.c_oAscItemType.Blank) || (colItem && colItem.t === Asc.c_oAscItemType.Blank)) {
+	const records = this.cacheDefinition && this.getRecords();
+	if (!records || records.getColsCount() === 0) {
 		return false;
 	}
-	return true;
+	const rowItem = rowItems[indexes.rowItemIndex];
+	const colItem = colItems[indexes.colItemIndex];
+	return !!rowItem && !!colItem && rowItem.t !== Asc.c_oAscItemType.Blank && colItem.t !== Asc.c_oAscItemType.Blank;
 };
 /**
  * @param {PivotFormatsManagerQuery} query
@@ -9333,10 +9397,16 @@ PivotRangeMapper.prototype.getPivotIndexByCell = function (activeCell, row, col)
 		const rowLabelsRange = this.getRowLabelsRange();
 		if (rowItems && rowLabelsRange.bbox.contains(activeCell.col, activeCell.row) && col < range.c1 + location.firstDataCol) {
 			const rowItem = rowItems[rowItemIndex];
+			if (!rowItem || isEmptyPivotAxis(rowFields, rowItems)) {
+				return null;
+			}
 			const rowFieldsOffset = this.getRowFieldsOffset();
 			const labelCol = activeCell.col - range.c1;
 			const xIndex = labelCol - rowFieldsOffset[rowItem.getR()];
 			const rowField = rowFields[xIndex + rowItem.getR()];
+			if (!rowField) {
+				return null;
+			}
 			const res = rowField.asc_getIndex();
 			return AscCommonExcel.st_VALUES !== res ? res : null;
 		}
@@ -9346,8 +9416,14 @@ PivotRangeMapper.prototype.getPivotIndexByCell = function (activeCell, row, col)
 		const colLabelsRange = this.getColLabelsRange()
 		if (colItems && colLabelsRange && colLabelsRange.bbox.contains(activeCell.col, activeCell.row) && row < range.r1 + location.firstDataRow) {
 			const colItem = colItems[colItemIndex];
+			if (!colItem || isEmptyPivotAxis(colFields, colItems)) {
+				return null;
+			}
 			const xIndex = activeCell.row - (range.r1 + location.firstHeaderRow) - colItem.getR();
 			const colField = colFields[xIndex + colItem.getR()];
+			if (!colField) {
+				return null;
+			}
 			const res = colField.asc_getIndex();
 			return AscCommonExcel.st_VALUES !== res ? res : null;
 		}
@@ -9493,6 +9569,9 @@ PivotRangeMapper.prototype.getEditRowLabelCellFunction = function(bbox) {
 	const location = this.pivot.location;
 	const rowItemIndex = bbox.r1 - (range.r1 + location.firstDataRow);
 	const rowItem = rowItems[rowItemIndex];
+	if (!rowItem || isEmptyPivotAxis(rowFields, rowItems)) {
+		return null;
+	}
 	if (rowItem.t !== Asc.c_oAscItemType.Data) {
 		if (rowItem.t === Asc.c_oAscItemType.Grand) {
 			return this.getEditRowGrandTotalCellFunction();
@@ -9560,6 +9639,9 @@ PivotRangeMapper.prototype.getEditColLabelCellFunction = function(bbox) {
 	const location = this.pivot.location;
 	const colItemIndex = bbox.c1 - (range.c1 + location.firstDataCol);
 	const colItem = colItems[colItemIndex];
+	if (!colItem || isEmptyPivotAxis(colFields, colItems)) {
+		return null;
+	}
 	if (colItem.t !== Asc.c_oAscItemType.Data) {
 		if (colItem.t === Asc.c_oAscItemType.Grand) {
 			return this.getEditColGrandTotalCellFunction()
@@ -9855,22 +9937,24 @@ PivotRangeMapper.prototype.getFieldIndexByCell = function(row, col) {
 		const rowItems = this.pivot.getRowItems();
 		const rowFields = this.pivot.asc_getRowFields();
 		const rowFieldsOffset = this.getRowFieldsOffset();
-		const r = range.r1 + location.firstDataRow - 1;
-		const c1 = range.c1;
-		const c2 = range.c1 + rowFieldsOffset[rowFieldsOffset.length - 1]
 		const rowItemIndex = selected.r1 - (range.r1 + location.firstDataRow);
 		const rowItem = rowItems[rowItemIndex];
+		if (!rowItem || isEmptyPivotAxis(rowFields, rowItems)) {
+			return null;
+		}
 		if (rowItem.t !== Asc.c_oAscItemType.Data) {
 			if (rowItem.t === Asc.c_oAscItemType.Grand) {
 				return null;
 			}
 			const rowField = rowFields[rowItem.getR()];
-			const pivotIndex = rowField.asc_getIndex();
-			return pivotIndex;
+			return rowField ? rowField.asc_getIndex() : null;
 		}
 		const labelCol = selected.c1 - range.c1;
 		const xIndex = labelCol - rowFieldsOffset[rowItem.getR()];
 		const rowField = rowFields[xIndex + rowItem.getR()];
+		if (!rowField) {
+			return null;
+		}
 		const pivotIndex = rowField.asc_getIndex();
 		if (pivotIndex !== st_VALUES) {
 			return pivotIndex;
@@ -9883,16 +9967,21 @@ PivotRangeMapper.prototype.getFieldIndexByCell = function(row, col) {
 		const colFields = this.pivot.asc_getColumnFields();
 		const colItemIndex = selected.c1 - (range.c1 + location.firstDataCol);
 		const colItem = colItems[colItemIndex];
+		if (!colItem || isEmptyPivotAxis(colFields, colItems)) {
+			return null;
+		}
 		if (colItem.t !== Asc.c_oAscItemType.Data) {
 			if (colItem.t === Asc.c_oAscItemType.Grand) {
 				return null;
 			}
 			const colField = colFields[colItem.getR()];
-			const pivotIndex = colField.asc_getIndex();
-			return pivotIndex;
+			return colField ? colField.asc_getIndex() : null;
 		}
 		const xIndex = selected.r1 - (range.r1 + location.firstHeaderRow) - colItem.getR();
 		const colField = colFields[xIndex + colItem.getR()];
+		if (!colField) {
+			return null;
+		}
 		const pivotIndex = colField.asc_getIndex();
 		if (pivotIndex !== st_VALUES) {
 			return pivotIndex;
@@ -12184,9 +12273,13 @@ PivotDataManager.prototype.getFieldIndex = function(isGrandRow, rowArrayV, colAr
  * @param {PivotDataElem} dataRow
  */
 PivotDataManager.prototype.update = function(dataRow) {
-	this.init(dataRow);
 	const rowItems = this.pivot.getRowItems();
 	const colItems = this.pivot.getColItems();
+	if (isEmptyPivotAxis(this.pivot.asc_getRowFields(), rowItems) ||
+		isEmptyPivotAxis(this.pivot.asc_getColumnFields(), colItems)) {
+		return;
+	}
+	this.init(dataRow);
 	const dataFields = this.pivot.asc_getDataFields();
 	const pivotRange = this.pivot.getRange();
 	const location = this.pivot.location;
@@ -22406,6 +22499,10 @@ PivotLayout.prototype.getGroupCellLayout = function() {
 };
 PivotLayout.prototype.canExpandCollapse = function() {
 	if (PivotLayoutType.rowField !== this.type && PivotLayoutType.colField !== this.type) {
+		return false;
+	}
+	if ((this.type === PivotLayoutType.rowField && (!this.rows || !this.rows.length)) ||
+		(this.type === PivotLayoutType.colField && (!this.cols || !this.cols.length))) {
 		return false;
 	}
 	if (this.rows && this.rows.length > 0 && this.rows[this.rows.length - 1].t !== Asc.c_oAscItemType.Data) {

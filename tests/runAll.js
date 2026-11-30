@@ -108,6 +108,7 @@ if (customTestDir)
 	'word/content-control/inline-level/date-time.html',
 	'word/custom-xml/custom-xml.html',
 	'word/document-calculation/floating-position/drawing.html',
+	'word/image-horizontal-rule/horizontalRule.html',
 	'word/document-calculation/paragraph.html',
 	'word/document-calculation/table/correctBadTable.html',
 	'word/document-calculation/table/flowTablePosition.html',

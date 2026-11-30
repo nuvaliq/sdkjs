@@ -1570,11 +1570,11 @@
 			}
 		},
 
-		cancelQueuedCommands : function(returnValue, maxGeneration)
+		cancelQueuedCommands : function(returnValue, maxGeneration, pendingNotifications)
 		{
 			if (0 === this.queueCommands.length)
 				return;
-			if (this.isSyncDispatching && !(this.api && this.api.isPluginQueuePausedForRefresh))
+			if (!pendingNotifications && this.isSyncDispatching && !(this.api && this.api.isPluginQueuePausedForRefresh))
 				return;
 
 			let startIndex = this.isCommandRunning ? 1 : 0;
@@ -1604,7 +1604,13 @@
 			{
 				let entry = cancelled[i];
 				let result = entry.task.type === CommandTaskType.Command ? undefined : returnValue;
-				this._notifyCommandResult(entry.task, result, entry.internalCallback, false);
+				if (pendingNotifications)
+				{
+					let notifications = entry.task.guid === this.internalGuid ? pendingNotifications.callbacks : pendingNotifications.replies;
+					notifications.push(() => this._notifyCommandResult(entry.task, result, entry.internalCallback, false));
+				}
+				else
+					this._notifyCommandResult(entry.task, result, entry.internalCallback, false);
 			}
 		},
 

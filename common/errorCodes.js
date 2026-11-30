@@ -239,6 +239,7 @@
 			ComplexFieldNoTOC    : -1102,
 
 			TextFormWrongFormat : -1201,
+			PdfEngineLoadError : -1202,
 
 			SecondaryAxis: 1001,
 			ComboSeriesError: 1002,
@@ -431,6 +432,7 @@
 	prot['ComplexFieldEmptyTOC']             = prot.ComplexFieldEmptyTOC;
 	prot['ComplexFieldNoTOC']                = prot.ComplexFieldNoTOC;
 	prot['TextFormWrongFormat']              = prot.TextFormWrongFormat;
+	prot['PdfEngineLoadError']               = prot.PdfEngineLoadError;
 	prot['SecondaryAxis']                    = prot.SecondaryAxis;
 	prot['ComboSeriesError']                 = prot.ComboSeriesError;
 

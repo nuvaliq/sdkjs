@@ -531,6 +531,7 @@
 		this.betweenPages = 20;
 
 		this.moduleState = ModuleState.None;
+		this._moduleOpenId = 0;
 
 		this.structure = null;
 		this.currentPage = -1;
@@ -884,69 +885,265 @@
 			}
 		};
 
-		this.onLoadModule = function()
+		this._releaseModuleScript = function(cycle)
 		{
-			this.moduleState = ModuleState.Loaded;
-			window["AscViewer"]["InitializeFonts"](this.Api.baseFontsPath !== undefined ? this.Api.baseFontsPath : undefined);
+			var attempt = cycle.attempt;
+			cycle.attempt = null;
+			if (!attempt || !attempt.script)
+				return;
 
-			if (this._fileData != null)
-			{
-				let data = this._fileData;
-				this._fileData = null;
-				this.open(data);
-			}
+			var script = attempt.script;
+			script.onerror = null;
+			if (script.parentNode)
+				script.parentNode.removeChild(script);
 		};
 
-		this.checkModule = function()
+		this._clearModuleLoad = function(cycle, state)
 		{
-			if (this.moduleState == ModuleState.Loaded)
-			{
-				// everything is loaded - ok
-				return true;
-			}
-			
-			if (this.moduleState == ModuleState.Loading)
-			{
-				// loading
-				return false;
-			}
+			this._moduleLoad = null;
+			this.moduleState = state;
+			clearTimeout(cycle.timer);
+			cycle.timer = null;
+			var viewer = window["AscViewer"];
+			if (cycle.legacyReady && viewer["onLoadModule"] === cycle.legacyReady)
+				delete viewer["onLoadModule"];
+			this._releaseModuleScript(cycle);
+		};
 
-			this.moduleState = ModuleState.Loading;
-
-			var scriptElem = document.createElement('script');
-			scriptElem.onerror = function()
+		this._getModuleOpenGuard = function(state, openId)
+		{
+			var viewer = this;
+			var api = this.Api;
+			var docGeneration = api.documentLoadGeneration;
+			var moduleGeneration = this._moduleLoadGeneration;
+			var session = this.openSessionId;
+			return function()
 			{
-				// TODO: try loading multiple times
+				return viewer.Api === api && api.DocumentRenderer === viewer &&
+					api.documentLoadGeneration === docGeneration && viewer.openSessionId === session &&
+					viewer._moduleLoadGeneration === moduleGeneration && viewer.moduleState === state &&
+					viewer._moduleOpenId === openId &&
+					!viewer.isDocumentContentReady && !api.isDocumentLoadComplete;
 			};
+		};
 
-			var _t = this;
-			window["AscViewer"]["onLoadModule"] = function() {
-				_t.onLoadModule();
-			};
-			
-			var basePath = window["AscViewer"]["baseEngineUrl"];
-			
-			var useWasm = false;
-			var webAsmObj = window["WebAssembly"];
-			if (typeof webAsmObj === "object")
+		this._scheduleModuleOpenError = function(errorCode, isCurrent)
+		{
+			var api = this.Api;
+			// Insertion and the compatibility engine can finish inside openDocument.
+			setTimeout(function() {
+				if (isCurrent())
+					api._finishPdfEngineLoadFailure(isCurrent, errorCode);
+			}, 0);
+		};
+
+		this._failModuleLoad = function(cycle, errorCode)
+		{
+			var hasPendingFile = this._fileData != null;
+			var isCurrent = this._getModuleOpenGuard(ModuleState.None, this._moduleOpenId);
+			this._fileData = null;
+			this._filePassword = undefined;
+			this._clearModuleLoad(cycle, ModuleState.None);
+			if (hasPendingFile)
+				this._scheduleModuleOpenError(errorCode, isCurrent);
+		};
+
+		this.cancelPendingModuleOpen = function()
+		{
+			var cycle = this._moduleLoad;
+			this._fileData = null;
+			this._filePassword = undefined;
+			// A legacy script can only signal through the shared callback. Keep its
+			// request in flight so neither it nor its successor can signal for the other.
+			if (cycle && cycle.managed)
+				this._clearModuleLoad(cycle, ModuleState.None);
+		};
+
+		this.onLoadModule = function()
+		{
+			if (this.moduleState === ModuleState.Loaded)
+				return;
+			window["AscViewer"]["InitializeFonts"](this.Api.baseFontsPath);
+			this.moduleState = ModuleState.Loaded;
+
+			var data = this._fileData;
+			var password = this._filePassword;
+			this._fileData = null;
+			this._filePassword = undefined;
+			if (data != null)
+				this.open(data, password);
+		};
+
+		this._appendModuleScript = function(cycle)
+		{
+			var viewer = this;
+			var engine = window["AscViewer"];
+			var attempt = { script: null, started: false };
+			cycle.attempt = attempt;
+			function isCurrent()
 			{
-				if (typeof webAsmObj["Memory"] === "function")
+				return viewer._moduleLoad === cycle && cycle.attempt === attempt;
+			}
+
+			var inserting = true;
+			var networkError = false;
+			function onNetworkError()
+			{
+				if (!isCurrent() || attempt.started)
+					return;
+				if (inserting)
 				{
-					if ((typeof webAsmObj["instantiateStreaming"] === "function") || (typeof webAsmObj["instantiate"] === "function"))
-						useWasm = true;
+					networkError = true;
+					return;
+				}
+				if (viewer._fileData == null || cycle.retryIndex === cycle.delays.length)
+				{
+					viewer._failModuleLoad(cycle, Asc.c_oAscError.ID.PdfEngineLoadError);
+					return;
+				}
+				viewer._releaseModuleScript(cycle);
+				cycle.timer = setTimeout(function() {
+					if (viewer._moduleLoad === cycle)
+					{
+						cycle.timer = null;
+						viewer._appendModuleScript(cycle);
+					}
+				}, cycle.delays[cycle.retryIndex++]);
+			}
+
+			function failInitialization()
+			{
+				if (isCurrent())
+					viewer._failModuleLoad(cycle, Asc.c_oAscError.ID.ConvertationOpenError);
+			}
+
+			function ready()
+			{
+				if (!isCurrent())
+					return;
+				if (!cycle.managed)
+				{
+					viewer._clearModuleLoad(cycle, ModuleState.None);
+					viewer.onLoadModule();
+					return;
+				}
+
+				var fontSelection = window["g_fonts_selection_bin"];
+				try
+				{
+					engine["InitializeFonts"](viewer.Api.baseFontsPath);
+				}
+				catch (error)
+				{
+					failInitialization();
+					return;
+				}
+				if (!isCurrent())
+					return;
+
+				if (fontSelection && window["g_fonts_selection_bin"] === fontSelection)
+					delete window["g_fonts_selection_bin"];
+				var data = viewer._fileData;
+				var password = viewer._filePassword;
+				viewer._fileData = null;
+				viewer._filePassword = undefined;
+				viewer._clearModuleLoad(cycle, ModuleState.Loaded);
+
+				if (data == null)
+					return;
+				var openId = viewer._moduleOpenId + 1;
+				var isCurrentOpen = viewer._getModuleOpenGuard(ModuleState.Loaded, openId);
+				try
+				{
+					viewer.open(data, password);
+				}
+				catch (error)
+				{
+					if (!isCurrentOpen())
+						return;
+					// Document setup may have queued readiness before it failed.
+					viewer.cancelPendingLoad(true);
+					if (viewer._reportedModuleOpenId !== openId)
+						viewer._scheduleModuleOpenError(Asc.c_oAscError.ID.ConvertationOpenError,
+							viewer._getModuleOpenGuard(ModuleState.Loaded, openId));
 				}
 			}
 
-			var src = basePath;
-			if (useWasm)
-				src += "drawingfile.js";
-			else
-				src += "drawingfile_ie.js";
+			try
+			{
+				var script = document.createElement("script");
+				attempt.script = script;
+				if (cycle.managed)
+				{
+					script["ascPdfWasmOwner"] = {
+						"isCurrent": isCurrent,
+						"begin": function() {
+							if (!isCurrent() || attempt.started)
+								return false;
+							attempt.started = true;
+							return true;
+						},
+						"ready": ready,
+						"failInitialization": failInitialization
+					};
+					script.onerror = onNetworkError;
+				}
+				else
+				{
+					cycle.legacyReady = ready;
+					engine["onLoadModule"] = ready;
+					script.onerror = function() {
+						if (isCurrent())
+						{
+							viewer.cancelPendingModuleOpen();
+							viewer._clearModuleLoad(cycle, ModuleState.None);
+						}
+					};
+				}
+				script.setAttribute("src", cycle.src);
+				script.setAttribute("type", "text/javascript");
+				document.getElementsByTagName("head")[0].appendChild(script);
+			}
+			catch (error)
+			{
+				if (isCurrent())
+					viewer._failModuleLoad(cycle, Asc.c_oAscError.ID.PdfEngineLoadError);
+				return;
+			}
+			inserting = false;
+			if (networkError)
+				onNetworkError();
+		};
 
-			scriptElem.setAttribute('src', src);
-			scriptElem.setAttribute('type','text/javascript');
-			document.getElementsByTagName('head')[0].appendChild(scriptElem);
+		this.checkModule = function(data, password)
+		{
+			if (arguments.length > 0)
+				this._moduleOpenId = (this._moduleOpenId || 0) + 1;
+			if (this.moduleState === ModuleState.Loaded)
+				return true;
+			if (arguments.length > 0)
+			{
+				this._fileData = data;
+				this._filePassword = password;
+			}
+			if (this.moduleState === ModuleState.Loading)
+				return false;
 
+			var wasm = window["WebAssembly"];
+			var useWasm = wasm && typeof wasm["Memory"] === "function" &&
+				(typeof wasm["instantiateStreaming"] === "function" || typeof wasm["instantiate"] === "function");
+			var cycle = {
+				src: window["AscViewer"]["baseEngineUrl"] + (useWasm ? "drawingfile.js" : "drawingfile_ie.js"),
+				managed: !this.Api.isSeparateModule && "currentScript" in document,
+				delays: [500, 2000],
+				retryIndex: 0,
+				timer: null,
+				attempt: null
+			};
+			this.moduleState = ModuleState.Loading;
+			this._moduleLoadGeneration = (this._moduleLoadGeneration || 0) + 1;
+			this._moduleLoad = cycle;
+			this._appendModuleScript(cycle);
 			return false;
 		};
 
@@ -1201,11 +1398,8 @@
 
 		this.open = function(data, password)
 		{
-			if (!this.checkModule())
-			{
-				this._fileData = data;
+			if (!this.checkModule(data, password))
 				return;
-			}
 
 			if (undefined !== password)
 			{
@@ -1243,6 +1437,7 @@
 			{
 				if (this.Api && !this.Api.isDocumentLoadComplete && this.Api._finishPluginQueuePause)
 					this.Api._finishPluginQueuePause(false);
+				this._reportedModuleOpenId = this._moduleOpenId;
 				this.Api.sendEvent("asc_onError", Asc.c_oAscError.ID.ConvertationOpenError, Asc.c_oAscError.Level.Critical);
 				return;
 			}
@@ -1305,6 +1500,7 @@
 			{
 				if (this.Api && !this.Api.isDocumentLoadComplete && this.Api._finishPluginQueuePause)
 					this.Api._finishPluginQueuePause(false);
+				this._reportedModuleOpenId = this._moduleOpenId;
 				this.Api.sendEvent("asc_onError", Asc.c_oAscError.ID.ConvertationOpenError, Asc.c_oAscError.Level.Critical);
 			}
 
@@ -1314,12 +1510,17 @@
 			let isLoad = AscCommon.g_oIdCounter.IsLoad();
 			AscCommon.g_oIdCounter.Set_Load(true);
 
-			let nMaxIdx = this.file.nativeFile["getStartID"]();
-			this.openForms();
-			this.openAnnots();
-			oDoc.UpdateCurMaxApIdx(nMaxIdx);
-
-			AscCommon.g_oIdCounter.Set_Load(isLoad);
+			try
+			{
+				let nMaxIdx = this.file.nativeFile["getStartID"]();
+				this.openForms();
+				this.openAnnots();
+				oDoc.UpdateCurMaxApIdx(nMaxIdx);
+			}
+			finally
+			{
+				AscCommon.g_oIdCounter.Set_Load(isLoad);
+			}
 		};
 
 		this._cancelPendingPaintCallbacks = function(pendingAfterPaint)
@@ -1357,6 +1558,9 @@
 			this.isDocumentContentReady = false;
 			this.isDocumentReady = false;
 			this._fileData = null;
+			this._filePassword = undefined;
+			if (this.cancelPendingModuleOpen)
+				this.cancelPendingModuleOpen();
 			this.isCMapLoading = false;
 			this.IsOpenFormsInProgress = false;
 			if (!keepFile && this.file)

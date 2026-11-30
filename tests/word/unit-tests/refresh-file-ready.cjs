@@ -4536,3 +4536,184 @@ test('onExpiredToken, direct updateversion refresh, empty Cell workbook, and App
         assert.equal(AscFonts.IsCheckSymbols, false);
     }
 });
+
+function flushAllTimers(harness) {
+    for (let i = 0; harness.timers.size > 0; i++) {
+        assert.ok(i < 100, 'font polling did not settle');
+        harness.flushTimers();
+    }
+}
+
+function createCellOpenHarness() {
+    const harness = createBaseRefreshHarness();
+    const {api, c_oAscAsyncActionType, c_oAscAsyncAction} = harness;
+    const assets = attachAssetLoaders(harness);
+    const extraFonts = [];
+    const cellGlobals = {
+        window: {},
+        c_oAscAsyncActionType,
+        c_oAscAsyncAction,
+        AscFonts: {
+            CFont: function(name) { this.name = name; },
+            FontPickerByCharacter: {extendFonts: fonts => fonts.push(...extraFonts.map(name => ({name})))}
+        }
+    };
+    const cell = name => loadMethod('cell/api.js', 'spreadsheet_api.prototype.', name, cellGlobals);
+    const opened = [];
+    Object.assign(api, {
+        isDocumentLoadComplete: false,
+        FontLoadWaitComplete: false,
+        asyncMethodCallback: undefined,
+        asyncFontsDocumentStartLoaded: cell('asyncFontsDocumentStartLoaded'),
+        asyncFontsDocumentEndLoaded: cell('asyncFontsDocumentEndLoaded'),
+        _loadFonts: cell('_loadFonts'),
+        _openDocumentEndCallback() {
+            if (this.isDocumentLoadComplete || !this.ServerIdWaitComplete || !this.FontLoadWaitComplete)
+                return;
+            this.isDocumentLoadComplete = true;
+            opened.push(this.FontLoader.fonts_loading.length);
+        }
+    });
+    return {harness, api, ...assets, extraFonts, opened};
+}
+
+test('Cell finishes opening when the workbook fonts start before the formula language fonts are loaded', () => {
+    const {harness, api, fonts, pendingFonts, extraFonts, opened} = createCellOpenHarness();
+    const localized = [];
+
+    // asc_setLocalization on SDK load requests a font for the localized error constants.
+    extraFonts.push('formula language');
+    pendingFonts.add('formula language');
+    api._loadFonts([], () => localized.push(pendingFonts.has('formula language')));
+    assert.equal(fonts.isWorking(), true);
+
+    // The workbook binary arrives before that font is ready (joining a live session).
+    pendingFonts.add('workbook');
+    fonts.LoadDocumentFonts([{name: 'workbook'}]);
+
+    pendingFonts.delete('workbook');
+    for (let i = 0; i < 3; i++)
+        harness.flushTimers();
+    assert.equal(fonts.isWorking(), true, 'the opening batch still waits for the formula font');
+    assert.deepEqual(opened, [], 'the workbook cannot open before the requested formula font is loaded');
+    assert.deepEqual(localized, []);
+
+    pendingFonts.delete('formula language');
+    flushAllTimers(harness);
+    assert.equal(api.FontLoadWaitComplete, true);
+    assert.deepEqual(opened, [0], 'the workbook opens once');
+    assert.deepEqual(localized, [false], 'the localization callback runs once after its font is loaded');
+    assert.equal(api.asyncMethodCallback, undefined);
+    assert.equal(api.IsLongActionCurrent, 0);
+});
+
+test('Cell drops a pending formula language font callback when the document is reopened during opening', () => {
+    const {harness, api, fonts, pendingFonts, extraFonts, opened} = createCellOpenHarness();
+
+    extraFonts.push('formula language');
+    pendingFonts.add('formula language');
+    api._loadFonts([], () => assert.fail('callback of the replaced document load'));
+    pendingFonts.add('workbook');
+    fonts.LoadDocumentFonts([{name: 'workbook'}]);
+
+    api.reopenFileWithReconnection({get_Id: () => 'next'});
+    pendingFonts.clear();
+    flushAllTimers(harness);
+    assert.deepEqual(opened, []);
+    assert.equal(api.asyncMethodCallback, undefined);
+    assert.equal(fonts.isWorking(), false);
+});
+
+test('Word continues opening when a pending font request has an async method callback', () => {
+    const harness = createBaseRefreshHarness();
+    const {api, c_oAscAsyncActionType, c_oAscAsyncAction} = harness;
+    const {fonts, pendingFonts} = attachAssetLoaders(harness);
+    const word = name => loadMethod('word/api.js', 'asc_docs_api.prototype.', name, {
+        c_oAscAsyncActionType, c_oAscAsyncAction, AscCommon: {g_oUserTexturePresets: []}
+    });
+    const imageLoads = [];
+    const calls = [];
+    Object.assign(api, {
+        isDocumentLoadComplete: false,
+        isOnlyReaderMode: true,
+        isPdfEditor: () => false,
+        DocInfo: {get_OfflineApp: () => false},
+        WordControl: {m_oLogicDocument: {ImageMap: {}}},
+        ImageLoader: {bIsAsyncLoadDocumentImages: false, LoadDocumentImages: map => imageLoads.push(map)},
+        asyncFontsDocumentStartLoaded: word('asyncFontsDocumentStartLoaded'),
+        asyncFontsDocumentEndLoaded: word('asyncFontsDocumentEndLoaded')
+    });
+
+    // A FontPickerByCharacter-style request: callback first, then the font batch.
+    api.asyncMethodCallback = () => calls.push(pendingFonts.has('symbols'));
+    pendingFonts.add('symbols');
+    fonts.LoadDocumentFonts2([{name: 'symbols'}]);
+
+    pendingFonts.add('document');
+    fonts.LoadDocumentFonts([{name: 'document'}]);
+    pendingFonts.clear();
+    flushAllTimers(harness);
+
+    assert.equal(imageLoads.length, 1, 'opening continues with document images');
+    assert.deepEqual(calls, [false], 'the pending callback runs once after its font is loaded');
+    assert.equal(api.asyncMethodCallback, undefined);
+    assert.equal(api.IsLongActionCurrent, 0);
+});
+
+test('Word inserts each hyperlink once after its own font when a second one is added on content ready', () => {
+    const harness = createBaseRefreshHarness();
+    const {api, c_oAscAsyncActionType, c_oAscAsyncAction} = harness;
+    const {fonts, pendingFonts} = attachAssetLoaders(harness);
+
+    const sandbox = {Asc: {editor: api}, AscCommon: {g_font_loader: fonts}};
+    sandbox.window = sandbox;
+    sandbox.AscFonts = sandbox.window.AscFonts = {CFont: function(name) { this.name = name; }};
+    vm.createContext(sandbox);
+    vm.runInContext(source('vendor/string.js'), sandbox);
+    vm.runInContext(source('common/libfont/character.js'), sandbox);
+    const picker = sandbox.AscFonts.FontPickerByCharacter;
+    picker.Ranges = [
+        {Start: 0x0400, End: 0x04FF, Name: 'cyrillic font'},
+        {Start: 0x4E00, End: 0x9FFF, Name: 'cjk font'}
+    ];
+    const fontOf = {'Ж': 'cyrillic font', '漢': 'cjk font'};
+
+    const word = name => loadMethod('word/api.js', 'asc_docs_api.prototype.', name, {
+        c_oAscAsyncActionType, c_oAscAsyncAction, AscCommon: {g_oUserTexturePresets: []}, AscFonts: sandbox.AscFonts
+    });
+    const inserted = [];
+    Object.assign(api, {
+        isDocumentLoadComplete: false,
+        isOnlyReaderMode: true,
+        isPdfEditor: () => false,
+        DocInfo: {get_OfflineApp: () => false},
+        WordControl: {m_oLogicDocument: {ImageMap: {}}},
+        // No document images: content becomes ready synchronously and a handler adds the second link.
+        ImageLoader: {bIsAsyncLoadDocumentImages: false, LoadDocumentImages: () => api.add_Hyperlink({Text: '漢'})},
+        asyncFontsDocumentStartLoaded: word('asyncFontsDocumentStartLoaded'),
+        asyncFontsDocumentEndLoaded: word('asyncFontsDocumentEndLoaded'),
+        add_Hyperlink: word('add_Hyperlink'),
+        private_CheckHeadingHyperlinkProps: () => null,
+        private_AddHyperlink(props) {
+            assert.equal(this, api);
+            inserted.push([props.Text, pendingFonts.has(fontOf[props.Text])]);
+        }
+    });
+
+    pendingFonts.add('cyrillic font');
+    api.add_Hyperlink({Text: 'Ж'});
+    pendingFonts.add('document');
+    fonts.LoadDocumentFonts([{name: 'document'}]);
+
+    pendingFonts.add('cjk font');
+    pendingFonts.delete('cyrillic font');
+    pendingFonts.delete('document');
+    for (let i = 0; i < 3; i++)
+        harness.flushTimers();
+    assert.deepEqual(inserted, [['Ж', false]], 'only the first link is inserted, after its font');
+
+    pendingFonts.delete('cjk font');
+    flushAllTimers(harness);
+    assert.deepEqual(inserted, [['Ж', false], ['漢', false]], 'the second link is inserted once, after its font');
+    assert.equal(api.asyncMethodCallback, undefined);
+});

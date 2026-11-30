@@ -835,6 +835,8 @@
 	 */
 	baseEditorsApi.prototype.sync_StartAction                = function(type, id, actionRestriction)
 	{
+		if (this._flushPdfEndActions)
+			this._flushPdfEndActions();
 		if (type !== c_oAscAsyncActionType.Empty)
 			this.sendEvent('asc_onStartAction', type, id);
 		//console.log("asc_onStartAction: type = " + type + " id = " + id);
@@ -3218,7 +3220,7 @@
 	baseEditorsApi.prototype._pausePluginQueueForRefresh = function() {
 		this.isPluginQueuePausedForRefresh = true;
 	};
-	baseEditorsApi.prototype._finishPluginQueuePause = function(canResume) {
+	baseEditorsApi.prototype._finishPluginQueuePause = function(canResume, pendingNotifications) {
 		var wasPaused = Boolean(this.isPluginQueuePausedForRefresh);
 		this.isPluginQueuePausedForRefresh = false;
 		var plugins = (typeof window !== 'undefined') ? window.g_asc_plugins : null;
@@ -3231,8 +3233,104 @@
 					flush.call(plugins);
 			}
 		} else if (plugins.cancelQueuedCommands) {
-			plugins.cancelQueuedCommands(false);
+			plugins.cancelQueuedCommands(false, undefined, pendingNotifications);
 		}
+	};
+	baseEditorsApi.prototype._finishPdfEngineLoadFailure = function(isCurrent, errorCode) {
+		if (!isCurrent())
+			return;
+
+		const actions = [];
+		if (this.isOpenActionActive)
+			actions.push([c_oAscAsyncActionType.BlockInteraction, c_oAscAsyncAction.Open]);
+		if (this.ServerIdWaitAction)
+			actions.push(this.ServerIdWaitAction);
+		this.isOpenActionActive = false;
+		this.ServerIdWaitAction = null;
+		this.isRefreshInProgress = false;
+
+		// Release the old opening's share of each counter before calling any observers.
+		const ends = [];
+		let restoreRestriction = null;
+		let longCallbacks = [], longParams = [];
+		for (const action of actions) {
+			const type = action[0], id = action[1];
+			if (type !== c_oAscAsyncActionType.Empty) {
+				for (const callback of this._getPdfLoadEventCallbacks('asc_onEndAction'))
+					ends.push(() => callback.call(this, type, id));
+			}
+			if (type === c_oAscAsyncActionType.BlockInteraction) {
+				this.IsLongActionCurrent = Math.max(0, this.IsLongActionCurrent - 1);
+				if (this.IsLongActionCurrent === 0 && this.LongActionCallbacks.length) {
+					longCallbacks = this.LongActionCallbacks;
+					longParams = this.LongActionCallbacksParams;
+					this.LongActionCallbacks = [];
+					this.LongActionCallbacksParams = [];
+				}
+			}
+			if (action[2] !== undefined) {
+				AscCommon.CollaborativeEditing.Set_GlobalLock(false);
+				this.IsActionRestrictionCurrent = Math.max(0, this.IsActionRestrictionCurrent - 1);
+				if (this.IsActionRestrictionCurrent === 0) {
+					restoreRestriction = this.IsActionRestrictionPrev;
+					this.IsActionRestrictionPrev = null;
+				}
+			}
+		}
+		if (this.restrictions & Asc.c_oAscRestrictionType.OnlySignatures)
+			restoreRestriction = null;
+		if (restoreRestriction !== null)
+			this.restrictions = restoreRestriction;
+
+		function notify(callback) {
+			try {
+				callback();
+			} catch (err) {
+				// A subscriber must not suppress another subscriber or the load error.
+			}
+		}
+		const notifyCurrent = callback => {
+			if (isCurrent())
+				notify(callback);
+		};
+		// A subscriber can synchronously start another action halfway through dispatch.
+		// Let that start finish delivering every paired end to the UI first.
+		let nextEnd = 0;
+		const flushEnds = () => {
+			while (nextEnd < ends.length)
+				notify(ends[nextEnd++]);
+		};
+		this._flushPdfEndActions = flushEnds;
+		const pluginNotifications = {replies: [], callbacks: []};
+		notifyCurrent(() => this._finishPluginQueuePause(false, pluginNotifications));
+		// The plugin frame waits for its reply even if a subscriber reopens the editor.
+		pluginNotifications.replies.forEach(notifyCurrent);
+		flushEnds();
+		if (this._flushPdfEndActions === flushEnds)
+			this._flushPdfEndActions = null;
+
+		if (restoreRestriction !== null) {
+			const notifyRestriction = callback => {
+				if (this.restrictions === restoreRestriction && this.IsActionRestrictionCurrent === 0)
+					notifyCurrent(callback);
+			};
+			notifyRestriction(() => this.macroRecorder.stop());
+			notifyRestriction(() => this.onUpdateRestrictions(this.getRestrictionSettings()));
+			notifyRestriction(() => this.checkInputMode());
+			for (const callback of this._getPdfLoadEventCallbacks('asc_onChangeRestrictions'))
+				notifyRestriction(() => callback.call(this, restoreRestriction));
+		}
+		for (let i = 0; i < longCallbacks.length && isCurrent(); ++i) {
+			if (this.IsLongActionCurrent > 0) {
+				this.LongActionCallbacks = longCallbacks.slice(i).concat(this.LongActionCallbacks);
+				this.LongActionCallbacksParams = longParams.slice(i).concat(this.LongActionCallbacksParams);
+				break;
+			}
+			notify(() => longCallbacks[i](longParams[i]));
+		}
+		pluginNotifications.callbacks.forEach(notifyCurrent);
+		for (const callback of this._getPdfLoadEventCallbacks('asc_onError'))
+			notifyCurrent(() => callback.call(this, errorCode, c_oAscError.Level.Critical));
 	};
 	baseEditorsApi.prototype._runAbortScope = function(fn) {
 		var isOuter = !this._activeAbortNotifications;
@@ -3429,6 +3527,8 @@
 	 * @param {Asc.asc_CDocInfo} docInfo
 	 */
 	baseEditorsApi.prototype.asc_refreshFile = function (docInfo) {
+		if (this._flushPdfEndActions)
+			this._flushPdfEndActions();
 		this._pausePluginQueueForRefresh();
 		let isInfinityLoop;
 		if (this.documentIsWopi) {

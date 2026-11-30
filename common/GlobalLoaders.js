@@ -162,8 +162,16 @@
 
         this.LoadDocumentFonts = function(fonts)
         {
+            // A pending batch of the same document that reports to the API (e.g. a font request
+            // with asyncMethodCallback) is still needed: keep its fonts in the opening batch.
+            let carriedFonts = null;
             if (this.check_loaded_timer_id !== -1 || null != this.endLoadingCallback)
+            {
+                if (null == this.endLoadingCallback && null == this.ThemeLoader && this.Api &&
+                    (this.Api.documentLoadGeneration || 0) === this._activeApiLoadGeneration)
+                    carriedFonts = this.fonts_loading;
                 this.cancelDocumentLoad();
+            }
             if (this.IsLoadDocumentFonts2)
                 return this.LoadDocumentFonts2(fonts);
 
@@ -198,6 +206,12 @@
                 this.AddLoadFonts("Wingdings", 0x0F);
                 this.AddLoadFonts("Courier New", 0x0F);
                 this.AddLoadFonts("Times New Roman", 0x0F);
+            }
+
+            if (carriedFonts)
+            {
+                for (let i = 0; i < carriedFonts.length; i++)
+                    this.AddLoadFontsNotPick(carriedFonts[i], 0x0F);
             }
 
 			this.BlockOperationType = undefined;
@@ -261,6 +275,7 @@
                 let themeLoader = this.ThemeLoader;
                 let api = this.Api;
                 let apiGeneration = this._activeApiLoadGeneration;
+                let isDocumentOpen = this.bIsLoadDocumentFirst === true;
                 this.endLoadingCallback = null;
                 this.BlockOperationType = undefined;
                 this.bIsLoadDocumentFirst = false;
@@ -279,7 +294,16 @@
                         endCallback.call(api);
                 }
                 else if (api && (api.documentLoadGeneration || 0) === apiGeneration)
+                {
+                    // The editors hand the end of a font batch to asyncMethodCallback first. The opening
+                    // batch must reach the document, so a pending callback runs after it instead.
+                    let pendingCallback = isDocumentOpen ? api.asyncMethodCallback : undefined;
+                    if (undefined !== pendingCallback)
+                        api.asyncMethodCallback = undefined;
                     api.asyncFontsDocumentEndLoaded(blockType);
+                    if (undefined !== pendingCallback && (api.documentLoadGeneration || 0) === apiGeneration)
+                        pendingCallback.call(api);
+                }
 
                 return;
             }

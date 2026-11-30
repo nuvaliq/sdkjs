@@ -5126,6 +5126,800 @@ var wb, ws, wsData, pivotStyle, tableName, defNameName, defNameLocalName, report
 		});
 	}
 
+	const emptyPivotSource = [["Category", "Value"], ["A", "1"], ["B", "2"]];
+	const twoAxisPivotSource = [
+		["Region", "Category", "Value"],
+		["East", "A", "1"], ["East", "B", "2"], ["West", "A", "3"], ["West", "B", "4"]
+	];
+	const multiValuePivotSource = [
+		["Category", "Val1", "Val2"],
+		["A", "1", "10"], ["B", "2", "20"]
+	];
+
+	function createFilterPivot(rows, cols, data, options = {}) {
+		const source = new Asc.Range(0, 120, data[0].length - 1, 120 + data.length - 1);
+		fillData(wsData, data, source);
+		ws.getRange3(2, 11, 12, 21).cleanAll();
+		const pivot = api._asc_insertPivot(wb, "Data!" + source.getName(), ws, new Asc.Range(11, 2, 11, 2));
+		const props = new Asc.CT_pivotTableDefinition();
+		props.asc_setRowGrandTotals(!!options.totals);
+		props.asc_setColGrandTotals(!!options.totals);
+		props.asc_setShowHeaders(!options.hideHeaders);
+		props.asc_setDefaultSubtotal(false);
+		pivot.asc_set(api, props);
+		rows.forEach(field => pivot.asc_addRowField(api, field));
+		cols.forEach(field => pivot.asc_addColField(api, field));
+		if (!options.noValues) {
+			const dataFields = options.dataFields || [data[0].length - 1];
+			dataFields.forEach(field => pivot.asc_addDataField(api, field));
+		}
+		if (options.tabular) {
+			setPivotLayout(pivot, "tabular");
+		}
+		return pivot;
+	}
+
+	function removeFilterPivot(id) {
+		ws.deletePivotTable(id);
+		ws.getRange3(2, 11, 12, 21).cleanAll();
+	}
+
+	function cellSelection(row, col) {
+		const selection = ws.selectionRange.clone();
+		selection.activeCell.row = row;
+		selection.activeCell.col = col;
+		selection.ranges = [new Asc.Range(col, row, col, row)];
+		return selection;
+	}
+
+	function filterPivotByLabel(pivot, field, caption = "NEVER_MATCH") {
+		const label = new Asc.CustomFilter();
+		label.asc_setOperator(Asc.c_oAscCustomAutoFilter.equals);
+		label.asc_setVal(caption);
+		const labels = new Asc.CustomFilters();
+		labels.asc_setAnd(true);
+		labels.asc_setCustomFilters([label]);
+		const filter = new Asc.AutoFilterObj();
+		filter.asc_setType(Asc.c_oAscAutoFilterTypes.CustomFilters);
+		filter.asc_setFilter(labels);
+		const options = new Asc.AutoFiltersOptions();
+		options.pivotObj = new Asc.PivotFilterObj();
+		options.pivotObj.asc_setIsPageFilter(false);
+		options.filter = filter;
+		pivot.filterByFieldIndex(api, options, field, true);
+	}
+
+	function filterPivotByValueGreaterThan(pivot, field, threshold = "9999", dataFieldFilter = 1) {
+		const condition = new Asc.CustomFilter();
+		condition.asc_setOperator(Asc.c_oAscCustomAutoFilter.isGreaterThan);
+		condition.asc_setVal(threshold);
+		const conditions = new Asc.CustomFilters();
+		conditions.asc_setAnd(true);
+		conditions.asc_setCustomFilters([condition]);
+		const filter = new Asc.AutoFilterObj();
+		filter.asc_setType(Asc.c_oAscAutoFilterTypes.CustomFilters);
+		filter.asc_setFilter(conditions);
+		const options = new Asc.AutoFiltersOptions();
+		options.pivotObj = new Asc.PivotFilterObj();
+		options.pivotObj.asc_setDataFieldIndexSorting(0);
+		options.pivotObj.asc_setDataFieldIndexFilter(dataFieldFilter);
+		options.pivotObj.asc_setIsPageFilter(false);
+		options.pivotObj.asc_setIsMultipleItemSelectionAllowed(false);
+		options.pivotObj.asc_setIsTop10Sum(false);
+		options.filter = filter;
+		pivot.filterByFieldIndex(api, options, field, true);
+	}
+
+	function clearPivotLabelFilter(pivot, field) {
+		pivot.asc_removePivotFilter(api, field, false, true, false, true);
+	}
+
+	function pivotDataCell(pivot) {
+		const range = pivot.getRange();
+		return {row: range.r1 + pivot.location.firstDataRow, col: range.c1 + pivot.location.firstDataCol};
+	}
+
+	function categoryCells(pivot, byRows) {
+		const {row, col} = pivotDataCell(pivot);
+		return byRows
+			? [[row, col - 1], [row, col], [row + 1, col - 1], [row + 1, col]]
+			: [[row - 1, col], [row, col], [row - 1, col + 1], [row, col + 1]];
+	}
+
+	function pivotCellValues(cells) {
+		return cells.map(([row, col]) => ws.getCell3(row, col).getValue());
+	}
+
+	function testEmptyPivotFilter() {
+		QUnit.test("Empty pivot filter clears rows and columns with totals disabled", function(assert) {
+			[true, false].forEach(byRows => {
+				const pivot = createFilterPivot(byRows ? [0] : [], byRows ? [] : [0], emptyPivotSource);
+				const cells = categoryCells(pivot, byRows);
+				const oldRange = pivot.getRange().clone();
+				const headerRow = byRows ? oldRange.r1 : pivotDataCell(pivot).row;
+				const header = ws.getCell3(headerRow, oldRange.c1).getValue();
+				try {
+					assert.deepEqual(pivotCellValues(cells), ["A", "1", "B", "2"]);
+					filterPivotByLabel(pivot, 0);
+					assert.deepEqual(pivotCellValues(cells), ["", "", "", ""], "All old cells are cleared");
+					const range = pivot.getRange();
+					assert.strictEqual(range.r2, range.r1 + pivot.location.firstDataRow);
+					assert.strictEqual(range.c2, range.c1 + pivot.location.firstDataCol);
+					assert.false(range.contains(cells[3][1], cells[3][0]), "The old second value was outside the new range");
+					assert.ok(header, "The report had a header");
+					assert.strictEqual(ws.getCell3(headerRow, range.c1).getValue(), header);
+				} finally {
+					removeFilterPivot(pivot.Get_Id());
+				}
+			});
+		});
+
+		QUnit.test("Empty pivot filter disables actions only on empty positions", function(assert) {
+			let pivot = createFilterPivot([1], [0], twoAxisPivotSource);
+			try {
+				const props = new Asc.CT_PivotField();
+				props.asc_setShowAll(true);
+				pivot.asc_getPivotFields()[0].asc_set(api, pivot, 0, props);
+				const beforeCell = pivotDataCell(pivot);
+				assert.true(pivot.getContextMenuInfo(cellSelection(beforeCell.row, beforeCell.col - 1)).asc_canGroup(),
+					"Grouping is available on a non-empty row label before filtering");
+				filterPivotByLabel(pivot, 1);
+				const {row, col} = pivotDataCell(pivot);
+				const rowLabelCell = {row, col: col - 1};
+				assert.false(pivot.canSortByCell(row, col));
+				assert.false(pivot.canSortByCell(rowLabelCell.row, rowLabelCell.col));
+				assert.false(pivot.getLayoutByCell(rowLabelCell.row, rowLabelCell.col).canExpandCollapse());
+				assert.false(pivot.getContextMenuInfo(cellSelection(rowLabelCell.row, rowLabelCell.col)).asc_canGroup());
+				assert.strictEqual(pivot.getDataFieldIndexByCell(row, col), null);
+				assert.strictEqual(pivot.getFieldIndexByCell(row, col - 1), null);
+				assert.strictEqual(pivot.rangeMapper.getEditRowLabelCellFunction(new Asc.Range(col - 1, row, col - 1, row)), null);
+				assert.false(pivot.asc_canShowDetails(row, col));
+				const range = pivot.getRange();
+				const colHeaderRow = range.r1 + pivot.location.firstHeaderRow;
+				assert.strictEqual(pivot.getLayoutByCell(colHeaderRow, col).fld, 0,
+					"The column label for source field zero is still available");
+				assert.strictEqual(pivot.getFieldIndexByCell(colHeaderRow, col), 0);
+				assert.true(pivot.getContextMenuInfo(cellSelection(colHeaderRow, col)).asc_canGroup(),
+					"Grouping stays available on valid opposite-axis labels");
+				const previous = ws.selectionRange.activeCell;
+				ws.selectionRange.activeCell = {row: row, col: col - 1};
+				try {
+					const header = pivot.getLayoutByCell(row - 1, col - 1);
+					assert.strictEqual(header.getSortFilterInfo(pivot, row - 1, col - 1).fld, 1,
+						"The compact row filter uses the first field when the selected label is empty");
+				} finally {
+					ws.selectionRange.activeCell = previous;
+				}
+			} finally {
+				removeFilterPivot(pivot.Get_Id());
+			}
+
+			pivot = createFilterPivot([0], [1], twoAxisPivotSource);
+			try {
+				const props = new Asc.CT_PivotField();
+				props.asc_setShowAll(true);
+				pivot.asc_getPivotFields()[0].asc_set(api, pivot, 0, props);
+				filterPivotByLabel(pivot, 1);
+				const {row, col} = pivotDataCell(pivot);
+				const colHeaderRow = pivot.getRange().r1 + pivot.location.firstHeaderRow;
+				assert.strictEqual(pivot.getColItems().length, 1);
+				assert.false(pivot.canSortByCell(row, col));
+				assert.false(pivot.canSortByCell(colHeaderRow, col));
+				assert.false(pivot.getLayoutByCell(colHeaderRow, col).canExpandCollapse());
+				assert.false(pivot.getContextMenuInfo(cellSelection(colHeaderRow, col)).asc_canGroup());
+				assert.strictEqual(pivot.getDataFieldIndexByCell(row, col), null);
+				assert.strictEqual(pivot.getFieldIndexByCell(colHeaderRow, col), null);
+				assert.strictEqual(pivot.rangeMapper.getPivotIndexByCell({row: colHeaderRow, col}, colHeaderRow, col), null);
+				assert.strictEqual(pivot.rangeMapper.getEditColLabelCellFunction(new Asc.Range(col, colHeaderRow, col, colHeaderRow)), null);
+				assert.strictEqual(pivot.getNoFilterItemFieldsMapArray(0, 0), null);
+				assert.strictEqual(pivot.getCellByGetPivotDataParams({
+					dataFieldName: "Value", optParams: ["Category", "A"]
+				}), null);
+				assert.false(pivot.asc_canShowDetails(row, col));
+				assert.strictEqual(pivot.getLayoutByCell(row, col - 1).fld, 0,
+					"The row label for source field zero is still available");
+				assert.strictEqual(pivot.getFieldIndexByCell(row, col - 1), 0);
+				assert.true(pivot.getContextMenuInfo(cellSelection(row, col - 1)).asc_canGroup(),
+					"Grouping stays available on valid row labels when columns are empty");
+			} finally {
+				removeFilterPivot(pivot.Get_Id());
+			}
+
+			["NEVER_MATCH", "A"].forEach(caption => {
+				pivot = createFilterPivot([], [0, 1], twoAxisPivotSource, {tabular: true});
+				try {
+					filterPivotByLabel(pivot, 0, "East");
+					filterPivotByLabel(pivot, 1, caption);
+					const {row, col} = pivotDataCell(pivot);
+					const header = pivot.getRange().r1 + pivot.location.firstHeaderRow;
+					const extraCol = col + 1;
+					assert.strictEqual(pivot.getColItems().length, 1);
+					assert.true(pivot.contains(extraCol, row), "The report includes the extra column");
+					assert.false(pivot.getLayoutByCell(header, extraCol).canExpandCollapse());
+					assert.strictEqual(pivot.getDataFieldIndexByCell(row, extraCol), null);
+					assert.strictEqual(pivot.getFieldIndexByCell(header, extraCol), null);
+					assert.strictEqual(pivot.rangeMapper.getPivotIndexByCell({row: header, col: extraCol}, header, extraCol), null);
+					assert.strictEqual(pivot.rangeMapper.getEditColLabelCellFunction(new Asc.Range(extraCol, header, extraCol, header)), null);
+					assert.strictEqual(pivot.getGetPivotDataFormulaByActiveCell(row, extraCol), undefined);
+				} finally {
+					removeFilterPivot(pivot.Get_Id());
+				}
+			});
+
+			[true, false].forEach(byRows => {
+				pivot = createFilterPivot(byRows ? [0, 1] : [], byRows ? [] : [0, 1], twoAxisPivotSource, {tabular: true});
+				try {
+					const {row, col} = pivotDataCell(pivot);
+					const items = byRows ? pivot.getRowItems() : pivot.getColItems();
+					const inherited = items.findIndex(item => item.getR() > 0);
+					assert.ok(inherited > 0, "The test uses an inherited parent label");
+					const point = byRows
+						? {row: row + inherited, col: pivot.getRange().c1}
+						: {row: pivot.getRange().r1 + pivot.location.firstHeaderRow, col: col + inherited};
+					assert.strictEqual(pivot.getFieldIndexByCell(point.row, point.col), 0);
+					assert.strictEqual(pivot.rangeMapper.getPivotIndexByCell(point, point.row, point.col), 0);
+				} finally {
+					removeFilterPivot(pivot.Get_Id());
+				}
+			});
+
+			pivot = createFilterPivot([0, 1], [], twoAxisPivotSource, {tabular: true});
+			const previous = ws.selectionRange.activeCell;
+			try {
+				const outline = new Asc.CT_PivotField();
+				outline.asc_setCompact(true);
+				outline.asc_setOutline(true);
+				pivot.asc_getPivotFields()[0].asc_set(api, pivot, 0, outline);
+				filterPivotByLabel(pivot, 1);
+				const {row} = pivotDataCell(pivot);
+				const labelCol = pivot.getRange().c1;
+				ws.selectionRange.activeCell = {row, col: labelCol};
+				const header = pivot.getLayoutByCell(row - 1, labelCol);
+				assert.strictEqual(header.type, Asc.PivotLayoutType.headerCompactRow);
+				assert.strictEqual(header.getSortFilterInfo(pivot, row - 1, labelCol).fld, 0);
+				assert.false(pivot.canSortByCell(row, labelCol));
+				assert.false(pivot.getLayoutByCell(row, labelCol).canExpandCollapse());
+				assert.strictEqual(pivot.rangeMapper.getEditRowLabelCellFunction(new Asc.Range(labelCol, row, labelCol, row)), null);
+			} finally {
+				ws.selectionRange.activeCell = previous;
+				removeFilterPivot(pivot.Get_Id());
+			}
+		});
+
+		QUnit.test("Empty pivot filter restores values on clear and follows undo and redo", function(assert) {
+			[true, false].forEach(byRows => {
+				const pivot = createFilterPivot(byRows ? [0] : [], byRows ? [] : [0], emptyPivotSource);
+				const id = pivot.Get_Id();
+				const cells = categoryCells(pivot, byRows);
+				const history = AscCommon.History;
+				try {
+					history.Clear();
+					filterPivotByLabel(pivot, 0);
+					assert.deepEqual(pivotCellValues(cells), ["", "", "", ""]);
+					history.Undo();
+					assert.deepEqual(pivotCellValues(categoryCells(ws.getPivotTableById(id), byRows)), ["A", "1", "B", "2"]);
+					history.Redo();
+					const filtered = ws.getPivotTableById(id);
+					assert.deepEqual(pivotCellValues(categoryCells(filtered, byRows)), ["", "", "", ""]);
+					clearPivotLabelFilter(filtered, 0);
+					assert.deepEqual(pivotCellValues(categoryCells(ws.getPivotTableById(id), byRows)), ["A", "1", "B", "2"]);
+				} finally {
+					removeFilterPivot(id);
+				}
+			});
+		});
+
+		QUnit.test("Empty pivot filter preserves ordinary pivots and the range without headers", function(assert) {
+			let pivot = createFilterPivot([], [], emptyPivotSource);
+			try {
+				const {row, col} = pivotDataCell(pivot);
+				assert.strictEqual(ws.getCell3(row, col).getValue(), "3");
+				assert.true(pivot.asc_canShowDetails(row, col));
+				assert.deepEqual(pivot.getNoFilterItemFieldsMapArray(0, 0), []);
+			} finally {
+				removeFilterPivot(pivot.Get_Id());
+			}
+
+			pivot = createFilterPivot([0], [], [...emptyPivotSource, ["", "5"], ["C", "0"], ["D", ""]], {totals: true});
+			try {
+				const sum = new Asc.CT_DataField();
+				sum.asc_setSubtotal(Asc.c_oAscDataConsolidateFunction.Sum);
+				pivot.asc_getDataFields()[0].asc_set(api, pivot, 0, sum);
+				const reportRows = getReportValues(pivot).slice(1);
+				const labels = new Map(reportRows);
+				assert.strictEqual(labels.get("A"), "1");
+				assert.strictEqual(labels.get("(blank)"), "5");
+				assert.strictEqual(labels.get("C"), "0");
+				assert.strictEqual(labels.get("D"), "");
+				const {row, col} = pivotDataCell(pivot);
+				const blankLabel = reportRows.findIndex(([label]) => label === "(blank)");
+				const zeroLabel = reportRows.findIndex(([label]) => label === "C");
+				const emptyLabel = reportRows.findIndex(([label]) => label === "D");
+				assert.ok(pivot.getRowItems()[blankLabel].x.length, "The source blank has an item path");
+				assert.strictEqual(pivot.getDataFieldIndexByCell(row + blankLabel, col), 0);
+				assert.strictEqual(pivot.getDataFieldIndexByCell(row + zeroLabel, col), 0, "A zero value preserves its data field");
+				assert.strictEqual(pivot.getDataFieldIndexByCell(row + emptyLabel, col), 0, "An empty value preserves its data field");
+				assert.strictEqual(pivot.getRowItems().at(-1).t, Asc.c_oAscItemType.Grand);
+				filterPivotByLabel(pivot, 0, "A");
+				assert.deepEqual(getReportValues(pivot).slice(1), [["A", "1"], ["Grand Total", "1"]]);
+			} finally {
+				removeFilterPivot(pivot.Get_Id());
+			}
+
+			[true, false].forEach(byRows => {
+				pivot = createFilterPivot(byRows ? [0] : [], byRows ? [] : [0], emptyPivotSource, {totals: true});
+				try {
+					filterPivotByLabel(pivot, 0);
+					const {row, col} = pivotDataCell(pivot);
+					const items = byRows ? pivot.getRowItems() : pivot.getColItems();
+					assert.strictEqual(items.length, 1);
+					assert.strictEqual(items[0].t, Asc.c_oAscItemType.Grand);
+					const grandLabelCell = byRows ? ws.getCell3(row, col - 1) : ws.getCell3(row - 1, col);
+					assert.strictEqual(grandLabelCell.getValue(), "Grand Total");
+					assert.strictEqual(pivot.getDataFieldIndexByCell(row, col), 0);
+				} finally {
+					removeFilterPivot(pivot.Get_Id());
+				}
+			});
+
+			pivot = createFilterPivot([0], [], emptyPivotSource, {totals: true});
+			try {
+				pivot.cacheDefinition.cacheRecords = new (pivot.getRecords().constructor)();
+				api._changePivotWithLock(pivot, (sheet, currentPivot) => currentPivot.setChanged(true));
+				const {row, col} = pivotDataCell(pivot);
+				assert.strictEqual(pivot.getRecords().getRowsCount(), 0);
+				assert.strictEqual(pivot.getRowItems().length, 1);
+				assert.strictEqual(pivot.getRowItems()[0].t, Asc.c_oAscItemType.Grand);
+				assert.strictEqual(pivot.getDataFieldIndexByCell(row, col), 0);
+				assert.false(pivot.asc_canShowDetails(row, col), "An empty cache has no records to show");
+				assert.false(new AscBuilder.Cell.ApiPivotTable(pivot, api).ShowDetails(1, 1));
+			} finally {
+				removeFilterPivot(pivot.Get_Id());
+			}
+
+			pivot = createFilterPivot([0, 1], [], twoAxisPivotSource, {tabular: true});
+			try {
+				pivot.asc_getStyleInfo().asc_setName(api, pivot, pivotStyle);
+				const props = new Asc.CT_PivotField();
+				props.asc_setInsertBlankRow(true);
+				pivot.asc_getPivotFields()[0].asc_set(api, pivot, 0, props);
+				const {row, col} = pivotDataCell(pivot);
+				const blank = pivot.getRowItems().findIndex(item => item.t === Asc.c_oAscItemType.Blank);
+				assert.strictEqual(blank, 2, "A separator follows the first two child rows");
+				assert.strictEqual(ws.getCell3(row + blank, pivot.getRange().c1).getValue(), "");
+				assert.strictEqual(ws.getCell3(row + blank, col).getValue(), "");
+				const separatorStyle = ws.sheetMergedStyles.getStyle(ws.hiddenManager, row + blank, col, ws);
+				const outsideStyle = ws.sheetMergedStyles.getStyle(ws.hiddenManager, row + blank, pivot.getRange().c2 + 1, ws);
+				assert.ok(separatorStyle && separatorStyle.table.length > 0, "The separator cell keeps its pivot style");
+				assert.false(Boolean(outsideStyle && outsideStyle.table.length > 0), "Cells outside the pivot have no pivot style");
+				assert.strictEqual(pivot.getDataFieldIndexByCell(row + blank, col), null);
+				assert.false(pivot.asc_canShowDetails(row + blank, col));
+				assert.true(pivot.asc_canShowDetails(row + blank + 1, col));
+			} finally {
+				removeFilterPivot(pivot.Get_Id());
+			}
+
+			pivot = createFilterPivot([0], [], emptyPivotSource, {hideHeaders: true, noValues: true});
+			try {
+				assert.strictEqual(pivot.location.firstDataRow, 0);
+				const beforeRange = pivot.getRange().clone();
+				assert.false(pivot.contains(beforeRange.c2 + 1, beforeRange.r1));
+				assert.false(pivot.asc_canShowDetails(beforeRange.r1, beforeRange.c2 + 1),
+					"Out-of-range cells to the right are rejected even while the pivot has items");
+				filterPivotByLabel(pivot, 0);
+				const range = pivot.getRange();
+				assert.strictEqual(range.r1, range.r2);
+				assert.strictEqual(range.c1, range.c2);
+				assert.false(pivot.asc_canShowDetails(range.r1, range.c2 + 1));
+			} finally {
+				removeFilterPivot(pivot.Get_Id());
+			}
+
+			pivot = createFilterPivot([], [0], emptyPivotSource);
+			try {
+				const {row, col} = pivotDataCell(pivot);
+				assert.strictEqual(pivot.getRowItems().length, 1);
+				assert.strictEqual(pivot.getColItems().length, 2);
+				assert.true(pivot.asc_canShowDetails(row, col + 1),
+					"Column-axis details check reads colItems when colItemIndex exceeds rowItems length");
+			} finally {
+				removeFilterPivot(pivot.Get_Id());
+			}
+		});
+
+		QUnit.test("Empty pivot filter excludes absent items from formulas and details", function(assert) {
+			const pivot = createFilterPivot([0], [], emptyPivotSource);
+			const id = pivot.Get_Id();
+			const {row, col} = pivotDataCell(pivot);
+			const result = ws.getRange4(0, 20);
+			const publicPivot = new AscBuilder.Cell.ApiPivotTable(pivot, api);
+			const initialSheetIds = new Set(wb.aWorksheets.map(sheet => sheet.getId()));
+			const activeSheet = wb.getActiveWs();
+			const viewHandlers = api.wb.wsViewHandlers;
+			// The view is uninitialized in this suite. Skip formatting the new sheet after its data is written.
+			api.wb.wsViewHandlers = new AscCommonExcel.asc_CHandlersList({});
+			try {
+				const formula = pivot.getGetPivotDataFormulaByActiveCell(row, col);
+				assert.ok(formula);
+				result.setValue("=" + formula);
+				assert.strictEqual(ws.getCell3(0, 20).getValue(), "1");
+				filterPivotByLabel(pivot, 0);
+				assert.strictEqual(ws.getCell3(0, 20).getValue(), "#REF!");
+				assert.strictEqual(pivot.getGetPivotDataFormulaByActiveCell(row, col), undefined);
+
+				const xmlItems = new DOMParser().parseFromString(getXml(pivot, false), "application/xml")
+					.querySelectorAll("rowItems > i");
+				assert.strictEqual(xmlItems.length, 1);
+				assert.strictEqual(xmlItems[0].children.length, 0);
+				const readPivot = pivot.clone();
+				assert.strictEqual(readPivot.getRowItems().length, 1);
+				assert.strictEqual(readPivot.getRowItems()[0].x.length, 0);
+				assert.strictEqual(readPivot.getLayoutByCell(row, col).fld, null);
+				assert.false(readPivot.canSortByCell(row, col));
+				assert.strictEqual(readPivot.getCellByGetPivotDataParams({
+					dataFieldName: "Value", optParams: ["Category", "A"]
+				}), null);
+				assert.false(readPivot.asc_canShowDetails(row, col));
+
+				assert.true(api.canEdit(), "The API call reaches the pivot validation");
+				wb.setActive(wsData.getIndex());
+				assert.false(publicPivot.ShowDetails(1, 1));
+				assert.strictEqual(wb.aWorksheets.length, initialSheetIds.size);
+				clearPivotLabelFilter(pivot, 0);
+				assert.strictEqual(ws.getCell3(0, 20).getValue(), "1");
+				assert.true(publicPivot.ShowDetails(1, 1));
+				assert.strictEqual(wb.aWorksheets.length, initialSheetIds.size + 1);
+				assert.strictEqual(wb.getActiveWs().getCell3(1, 0).getValue(), "A");
+				removeFilterPivot(id);
+				testPendingPivotDetails(assert);
+			} finally {
+				api.wb.wsViewHandlers = viewHandlers;
+				result.setValue("");
+				removeFilterPivot(id);
+				for (const sheet of wb.aWorksheets.slice()) {
+					if (!initialSheetIds.has(sheet.getId())) {
+						api.asc_deleteWorksheet([sheet.getIndex()]);
+					}
+				}
+				wb.setActive(activeSheet.getIndex());
+			}
+		});
+
+		QUnit.test("Empty pivot filter handles leading Values field with multiple data fields", function(assert) {
+			const initialSheetIds = new Set(wb.aWorksheets.map(sheet => sheet.getId()));
+			const activeSheet = wb.getActiveWs();
+			const viewHandlers = api.wb.wsViewHandlers;
+			api.wb.wsViewHandlers = new AscCommonExcel.asc_CHandlersList({});
+			try {
+				[true, false].forEach(byRows => {
+					const pivot = createFilterPivot([], [], multiValuePivotSource, {
+						dataFields: [1, 2],
+						tabular: true
+					});
+					try {
+						if (byRows) {
+							pivot.asc_moveToRowField(api, Asc.st_VALUES);
+							pivot.asc_addRowField(api, 0);
+						} else {
+							pivot.asc_addColField(api, 0);
+						}
+						const axisFields = byRows ? pivot.asc_getRowFields() : pivot.asc_getColumnFields();
+						assert.deepEqual(axisFields.map(field => field.asc_getIndex()), [Asc.st_VALUES, 0],
+							"Values precedes Category on the tested axis");
+						if (!byRows) {
+							const showAs = new Asc.CT_DataField();
+							showAs.setShowAs(Asc.c_oAscShowDataAs.PercentOfTotal, 0, 0);
+							showAs.asc_setSubtotal(Asc.c_oAscDataConsolidateFunction.Sum);
+							pivot.asc_getDataFields()[0].asc_set(api, pivot, 0, showAs);
+						}
+						filterPivotByValueGreaterThan(pivot, 0, "9999", 1);
+						const items = byRows ? pivot.getRowItems() : pivot.getColItems();
+						assert.strictEqual(items.length, 1);
+						assert.strictEqual(items[0].x.length, 0, "No orphan Values items remain after an empty filter");
+						const {row, col} = pivotDataCell(pivot);
+						assert.strictEqual(ws.getCell3(row, col).getValue(), "", "Empty data cell stays blank without 0%");
+						const labelCell = byRows
+							? {row, col: pivot.getRange().c1 + 1}
+							: {row: pivot.getRange().r1 + pivot.location.firstHeaderRow + 1, col};
+						assert.false(pivot.getLayoutByCell(labelCell.row, labelCell.col).canExpandCollapse());
+						assert.false(pivot.canSortByCell(labelCell.row, labelCell.col));
+						assert.strictEqual(pivot.getFieldIndexByCell(labelCell.row, labelCell.col), null);
+						assert.strictEqual(pivot.getDataFieldIndexByCell(row, col), null);
+						assert.strictEqual(pivot.getGetPivotDataFormulaByActiveCell(row, col), undefined);
+						assert.false(pivot.asc_canShowDetails(row, col));
+						assert.false(new AscBuilder.Cell.ApiPivotTable(pivot, api).ShowDetails(1, 1));
+						assert.strictEqual(wb.aWorksheets.length, initialSheetIds.size,
+							"Value-filtered leading Values pivot does not dump unfiltered rows on ShowDetails");
+
+						const legacyPivot = pivot.clone();
+						const itemsTag = byRows ? "rowItems" : "colItems";
+						const legacyXml = getXml(pivot, false).replace(
+							new RegExp(`<${itemsTag}[^>]*>[\\s\\S]*?<\\/${itemsTag}>`),
+							`<${itemsTag} count="2"><i i="0"><x v="0"/></i><i i="1"><x v="1"/></i></${itemsTag}>`
+						);
+						new AscCommon.openXml.SaxParserBase().parse(legacyXml, legacyPivot);
+						const legacyItems = byRows ? legacyPivot.getRowItems() : legacyPivot.getColItems();
+						assert.strictEqual(legacyItems.length, 2);
+						assert.strictEqual(legacyItems[0].x.length, 1);
+						assert.strictEqual(legacyPivot.getDataFieldIndexByCell(row, col), null);
+						assert.false(legacyPivot.canSortByCell(row, col));
+						assert.strictEqual(legacyPivot.getGetPivotDataFormulaByActiveCell(row, col), undefined);
+						assert.strictEqual(legacyPivot.getCellByGetPivotDataParams({
+							dataFieldName: "Sum of Val1", optParams: ["Category", "A"]
+						}), null);
+						assert.false(legacyPivot.asc_canShowDetails(row, col));
+					} finally {
+						removeFilterPivot(pivot.Get_Id());
+					}
+				});
+
+				const pivotWithTotals = createFilterPivot([], [], multiValuePivotSource, {
+					dataFields: [1, 2],
+					totals: true
+				});
+				try {
+					pivotWithTotals.asc_moveToRowField(api, Asc.st_VALUES);
+					pivotWithTotals.asc_addRowField(api, 0);
+					filterPivotByLabel(pivotWithTotals, 0);
+					const items = pivotWithTotals.getRowItems();
+					assert.strictEqual(items.length, 2);
+					assert.strictEqual(items[0].t, Asc.c_oAscItemType.Grand);
+					assert.strictEqual(items[1].t, Asc.c_oAscItemType.Grand);
+				} finally {
+					removeFilterPivot(pivotWithTotals.Get_Id());
+				}
+			} finally {
+				api.wb.wsViewHandlers = viewHandlers;
+				for (const sheet of wb.aWorksheets.slice()) {
+					if (!initialSheetIds.has(sheet.getId())) {
+						api.asc_deleteWorksheet([sheet.getIndex()]);
+					}
+				}
+				wb.setActive(activeSheet.getIndex());
+			}
+		});
+	}
+
+	function testPendingPivotDetails(assert) {
+		const history = AscCommon.History;
+		const check = api._addWorksheetsCheck;
+		const selection = ws.selectionRange.activeCell;
+		const protection = wb.workbookProtection ? wb.workbookProtection.clone() : null;
+		const viewMode = api.isViewMode;
+		let completeLock;
+		let checkCalls = 0;
+		api._addWorksheetsCheck = callback => {
+			checkCalls++;
+			completeLock = callback;
+		};
+		try {
+			const deletedPivot = createFilterPivot([0], [], emptyPivotSource);
+			const deletedId = deletedPivot.Get_Id();
+			try {
+				const {row, col} = pivotDataCell(deletedPivot);
+				const deletedPublic = new AscBuilder.Cell.ApiPivotTable(deletedPivot, api);
+				ws.deletePivotTable(deletedId);
+				assert.strictEqual(deletedPivot.GetWS(), ws, "Deleted pivot keeps its worksheet reference");
+				checkCalls = 0;
+				assert.false(api.asc_pivotShowDetails(deletedPivot, {row, col}),
+					"A deleted pivot is rejected before requesting a worksheet lock");
+				assert.false(deletedPublic.ShowDetails(1, 1),
+					"Public ShowDetails returns false for a deleted pivot");
+				assert.strictEqual(checkCalls, 0, "No worksheet lock is requested for a deleted pivot");
+			} finally {
+				removeFilterPivot(deletedId);
+			}
+
+			for (const change of ["remove", "shrink", "protect", "view", "replace", "missing cache records", "reopen"]) {
+				let pivot = createFilterPivot([0], [], emptyPivotSource);
+				const id = pivot.Get_Id();
+				try {
+					assert.strictEqual(ws.getPivotTableById(id), pivot, "The pivot belongs to its source sheet");
+					completeLock = null;
+					const {row, col} = pivotDataCell(pivot);
+					wb.setActive(ws.getIndex());
+					ws.selectionRange.activeCell = {row: change === "shrink" ? row + 1 : row, col};
+					const count = wb.getWorksheetCount();
+					assert.true(api.asc_pivotShowDetails(pivot), change + " starts on a valid selection");
+					assert.strictEqual(typeof completeLock, "function");
+					assert.strictEqual(wb.getWorksheetCount(), count, "No sheet before the lock");
+
+					if (change === "remove") {
+						ws.deletePivotTable(id);
+					} else if (change === "shrink") {
+						filterPivotByLabel(pivot, 0, "A");
+						assert.false(pivot.contains(col, row + 1));
+					} else if (change === "protect") {
+						const props = new Asc.CWorkbookProtection();
+						props.setLockStructure(true);
+						wb.setProtectedWorkbook(props, false);
+					} else if (change === "view") {
+						api.isViewMode = true;
+					} else if (change === "missing cache records") {
+						pivot.cacheDefinition.cacheRecords = null;
+					} else if (change === "reopen") {
+						api.wbModel = new AscCommonExcel.Workbook(api.handlers, api, false);
+						api.wbModel.aWorksheetsById[ws.getId()] = ws;
+					} else {
+						ws.deletePivotTable(id);
+						pivot = createFilterPivot([0], [], [["Category", "Value"], ["A", "3"], ["B", "4"]]);
+						pivot.Id = id;
+						assert.strictEqual(ws.getPivotTableById(id), pivot, "The replacement keeps the original ID");
+						ws.selectionRange.activeCell.row = row + 1;
+						wb.setActive(wsData.getIndex());
+					}
+
+					const sheetsBefore = wb.getWorksheetCount();
+					const historyBefore = [history.Index, history.Points.length, history.Transaction];
+					completeLock(true);
+					if (change === "protect") {
+						assert.false(api.asc_pivotShowDetails(pivot), "A protected workbook refuses a new request");
+					}
+					if (change === "replace") {
+						assert.strictEqual(wb.getWorksheetCount(), sheetsBefore + 1);
+						assert.strictEqual(wb.getActiveWs().getCell3(1, 1).getValue(), "3",
+							"The current pivot supplies the data for the original coordinates");
+					} else {
+						assert.strictEqual(wb.getWorksheetCount(), sheetsBefore, change + " leaves the sheet count unchanged");
+						assert.deepEqual([history.Index, history.Points.length, history.Transaction], historyBefore,
+							change + " leaves history unchanged");
+					}
+				} finally {
+					api.wbModel = wb;
+					wb.workbookProtection = protection ? protection.clone() : null;
+					api.isViewMode = viewMode;
+					removeFilterPivot(id);
+				}
+			}
+		} finally {
+			api._addWorksheetsCheck = check;
+			ws.selectionRange.activeCell = selection;
+		}
+
+		testStrictCollabShowDetailsLockRelease(assert);
+	}
+
+	function testStrictCollabShowDetailsLockRelease(assert) {
+		const collab = api.collaborativeEditing;
+		const history = AscCommon.History;
+		const origUseType = collab.m_nUseType;
+		const origFast = collab.m_bFast;
+		const origLocks = collab.m_arrNeedUnlock2.slice();
+		const origChanges = collab.m_arrChanges.slice();
+		const origCheckLocks = collab.m_arrCheckLocks.slice();
+		const origAskLock = collab.handlers.handlers["askLock"];
+		const origAscSave = api.asc_Save;
+		const origSelection = ws.selectionRange.activeCell;
+		const origProtection = wb.workbookProtection ? wb.workbookProtection.clone() : null;
+		const origCellEditMode = api.wb.isCellEditMode;
+		const origCellEditor = api.wb.cellEditor;
+		const scratchCell = ws.getRange4(0, 20);
+		const scenarios = [
+			"release-empty",
+			"preserve-existing-lock",
+			"preserve-other-changes",
+			"preserve-redo",
+			"preserve-undo",
+			"preserve-cell-editor",
+			"reopen-skip"
+		];
+
+		try {
+			for (const scenario of scenarios) {
+				const pivot = createFilterPivot([0], [], emptyPivotSource);
+				const id = pivot.Get_Id();
+				let pendingLockCallback = null;
+				const saveCalls = [];
+				try {
+					history.Clear();
+					collab.m_arrNeedUnlock2.length = 0;
+					collab.m_arrChanges.length = 0;
+					collab.m_arrCheckLocks.length = 0;
+					collab.startCollaborationEditing();
+					collab.setFast(false);
+					if (scenario === "preserve-existing-lock") {
+						const existingLock = new AscCommonExcel.CLock(collab.getLockInfo(
+							AscCommonExcel.c_oAscLockTypeElem.Object, null, ws.getId(), "existing-edit"
+						));
+						existingLock.setType(AscCommon.c_oAscLockTypes.kLockTypeMine);
+						collab.m_arrNeedUnlock2.push(existingLock);
+					} else if (scenario === "preserve-other-changes") {
+						collab.addChanges({id: "coauthor-change"});
+					} else if (scenario === "preserve-redo" || scenario === "preserve-undo") {
+						scratchCell.setValue("saved");
+						history.SavedIndex = history.Index;
+						if (scenario === "preserve-redo") {
+							scratchCell.setValue("undone");
+							assert.true(history.Undo(), "preserve-redo builds a real redo point");
+							history.RemovePointsByDeleteIndex();
+							assert.false(history.Can_Undo(), "preserve-redo clears saved undo history");
+							assert.true(history.Can_Redo(), "preserve-redo keeps a redo point");
+						} else {
+							assert.true(history.Can_Undo(), "preserve-undo keeps a saved undo point");
+							assert.false(history.Can_Redo(), "preserve-undo has no redo point");
+						}
+						assert.false(history.Have_Changes(true), scenario + " has no unsaved changes");
+					} else if (scenario === "preserve-cell-editor") {
+						api.wb.isCellEditMode = true;
+						api.wb.cellEditor = {hasUnsavedChanges: () => false};
+						assert.true(api.asc_getCellEditMode(), "preserve-cell-editor enters cell edit mode");
+						assert.false(api._hasUncommittedCellChanges(), "preserve-cell-editor has no unsaved cell text");
+					}
+					collab.handlers.handlers["askLock"] = (_locks, cb) => { pendingLockCallback = cb; };
+					api.asc_Save = isAutoSave => { saveCalls.push(isAutoSave); return true; };
+
+					const {row, col} = pivotDataCell(pivot);
+					wb.setActive(ws.getIndex());
+					ws.selectionRange.activeCell = {row, col};
+					assert.true(api.asc_pivotShowDetails(pivot), scenario + " requests add-sheet lock");
+					assert.strictEqual(typeof pendingLockCallback, "function", scenario + " sends askLock");
+
+					if (scenario === "reopen-skip") {
+						api.wbModel = new AscCommonExcel.Workbook(api.handlers, api, false);
+						api.wbModel.aWorksheetsById[ws.getId()] = ws;
+					} else {
+						const props = new Asc.CWorkbookProtection();
+						props.setLockStructure(true);
+						wb.setProtectedWorkbook(props, false);
+					}
+
+					const locksBeforeResponse = collab.getOwnLocksLength();
+					pendingLockCallback({lock: true});
+					assert.strictEqual(collab.getOwnLocksLength(), locksBeforeResponse + 1,
+						scenario + " records the granted add-sheet lock in m_arrNeedUnlock2");
+					if (scenario === "release-empty") {
+						assert.deepEqual(saveCalls, [true],
+							"Strict co-editing triggers auto-save unlock when no other locks, changes, history, or editor exist");
+					} else {
+						assert.deepEqual(saveCalls, [],
+							scenario + " does not trigger auto-save when prior locks, pending changes, history, editor, or reopen exist");
+						if (scenario === "preserve-other-changes") {
+							assert.true(collab.haveOtherChanges(), "Pending co-author changes stay unapplied");
+						} else if (scenario === "preserve-redo") {
+							assert.true(history.Can_Redo(), "The redo stack is preserved");
+						} else if (scenario === "preserve-undo") {
+							assert.true(history.Can_Undo(), "The undo stack is preserved");
+						}
+					}
+				} finally {
+					api.wbModel = wb;
+					api.wb.isCellEditMode = origCellEditMode;
+					api.wb.cellEditor = origCellEditor;
+					wb.workbookProtection = origProtection ? origProtection.clone() : null;
+					collab.m_nUseType = origUseType;
+					collab.m_bFast = origFast;
+					collab.m_arrNeedUnlock2.length = 0;
+					collab.m_arrChanges.length = 0;
+					collab.m_arrCheckLocks.length = 0;
+					collab.Set_GlobalLock(false);
+					history.Clear();
+					scratchCell.cleanAll();
+					removeFilterPivot(id);
+				}
+			}
+		} finally {
+			api.wb.isCellEditMode = origCellEditMode;
+			api.wb.cellEditor = origCellEditor;
+			collab.m_nUseType = origUseType;
+			collab.m_bFast = origFast;
+			collab.m_arrNeedUnlock2.length = 0;
+			origLocks.forEach(lock => collab.m_arrNeedUnlock2.push(lock));
+			collab.m_arrChanges.length = 0;
+			origChanges.forEach(change => collab.m_arrChanges.push(change));
+			collab.m_arrCheckLocks.length = 0;
+			origCheckLocks.forEach(lock => collab.m_arrCheckLocks.push(lock));
+			collab.Set_GlobalLock(false);
+			if (origAskLock === undefined) {
+				delete collab.handlers.handlers["askLock"];
+			} else {
+				collab.handlers.handlers["askLock"] = origAskLock;
+			}
+			api.asc_Save = origAscSave;
+			ws.selectionRange.activeCell = origSelection;
+			api._onUpdateDocumentCanSave();
+		}
+	}
+
 	function testFiltersReIndex() {
 		QUnit.test("Test: filters reIndex", function(assert) {
 			var pivot = api._asc_insertPivot(wb, dataRef, ws, reportRange);
@@ -6114,5 +6908,7 @@ var wb, ws, wsData, pivotStyle, tableName, defNameName, defNameLocalName, report
 		testPivotShowAs();
 
 		testPivotShowDetails();
+
+		testEmptyPivotFilter();
 	}
 });

@@ -7640,28 +7640,76 @@ var editor;
 	* @return {boolean} Success
 	*/
 	spreadsheet_api.prototype.asc_pivotShowDetails = function(opt_pivotTable, opt_activeCell) {
-		if (this.collaborativeEditing.getGlobalLock() || !this.canEdit()) {
+		if (!this.wbModel || this.collaborativeEditing.getGlobalLock() || !this.canEdit() || this.asc_isProtectedWorkbook()) {
 			return false;
 		}
-		let t = this;
-		let ws = this.wbModel.getActiveWs();
-		let activeCell = opt_activeCell || ws.selectionRange.activeCell;
-		let pivotTable = opt_pivotTable || ws.getPivotTable(activeCell.col, activeCell.row);
+		const t = this;
+		const workbook = this.wbModel;
+		const ws = workbook.getActiveWs();
+		const activeCell = opt_activeCell || (ws && ws.selectionRange.activeCell);
+		if (!activeCell) {
+			return false;
+		}
+		const targetRow = activeCell.row;
+		const targetCol = activeCell.col;
+		const pivotTable = opt_pivotTable || (ws && ws.getPivotTable(targetCol, targetRow));
 		if (!pivotTable) {
 			return false;
 		}
-		this._addWorksheetsCheck(function(res){
+		const sourceWs = pivotTable.GetWS() || ws;
+		if (!sourceWs) {
+			return false;
+		}
+		const sourceWsId = sourceWs.getId();
+		const pivotId = pivotTable.Get_Id();
+		const registeredWs = workbook.getWorksheetById(sourceWsId);
+		if (!registeredWs || registeredWs.getPivotTableById(pivotId) !== pivotTable) {
+			return false;
+		}
+		if (!pivotTable.asc_canShowDetails(targetRow, targetCol)) {
+			return false;
+		}
+		const indexes = pivotTable.getItemsIndexesByActiveCell(targetRow, targetCol);
+		if (pivotTable.getNoFilterItemFieldsMapArray(indexes.rowItemIndex, indexes.colItemIndex) === null) {
+			return false;
+		}
+		const ownLocksBefore = this.collaborativeEditing.getOwnLocksLength();
+		function releaseUnusedLock() {
+			if (t.wbModel !== workbook || !t.collaborativeEditing ||
+				!t.collaborativeEditing.getCollaborativeEditing() || t.collaborativeEditing.getFast()) {
+				return;
+			}
+			if (ownLocksBefore === 0 && t.collaborativeEditing.getOwnLocksLength() > 0 &&
+				!History.Have_Changes(true) && !History.Can_Undo() && !History.Can_Redo() &&
+				!t.collaborativeEditing.haveOtherChanges() && !t.asc_getCellEditMode()) {
+				t.asc_Save(true);
+			}
+		}
+		this._addWorksheetsCheck(function(res) {
 			if (!res) {
+				return;
+			}
+			if (t.wbModel !== workbook || !t.canEdit() || t.asc_isProtectedWorkbook()) {
+				releaseUnusedLock();
+				return;
+			}
+			const currentWs = workbook.getWorksheetById(sourceWsId);
+			const currentPivot = currentWs && currentWs.getPivotTableById(pivotId);
+			if (!currentPivot || !currentPivot.asc_canShowDetails(targetRow, targetCol)) {
+				releaseUnusedLock();
+				return;
+			}
+			const currentIndexes = currentPivot.getItemsIndexesByActiveCell(targetRow, targetCol);
+			const itemMapArray = currentPivot.getNoFilterItemFieldsMapArray(currentIndexes.rowItemIndex, currentIndexes.colItemIndex);
+			if (itemMapArray === null) {
+				releaseUnusedLock();
 				return;
 			}
 			History.Create_NewPoint();
 			History.StartTransaction();
-			const indexes = pivotTable.getItemsIndexesByActiveCell(activeCell.row, activeCell.col);
-			const itemMapArray = pivotTable.getNoFilterItemFieldsMapArray(indexes.rowItemIndex, indexes.colItemIndex)
-			let worksheets = t._addWorksheetsWithoutLock([pivotTable.getShowDetailsSheetName(itemMapArray)], this.wbModel.getActive());
-			let ws = worksheets[0];			
+			const worksheets = t._addWorksheetsWithoutLock([currentPivot.getShowDetailsSheetName(itemMapArray)], workbook.getActive());
 
-			let lengths = pivotTable.showDetails(ws, itemMapArray);
+			let lengths = currentPivot.showDetails(worksheets[0], itemMapArray);
 
 			let range = new Asc.Range(0, 0, lengths.colLength, lengths.rowLength);
 			let ref = range.getAbsName();
