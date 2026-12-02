@@ -684,6 +684,12 @@
     CActionRunScript.prototype.Copy = function() {
         return new CActionRunScript(this.GetScript());
     };
+    CActionRunScript.prototype.GetEventTarget = function() {
+        let oCaller = this.GetCallerFiled();
+        return oCaller.IsLink && oCaller.IsLink()
+            ? oCaller.GetDocument().GetDocumentApi()
+            : oCaller.GetFormApi();
+    };
     CActionRunScript.prototype.Do = function() {
         let oField          = this.GetCallerFiled();
         let oDoc            = oField.GetDocument();
@@ -699,7 +705,7 @@
 
         const oEvent = oDoc.CreateEvent({
             "name": this.GetTriggerName(),
-            "target": oField.GetFormApi(),
+            "target": this.GetEventTarget(),
             "rc": true
         });
 
@@ -724,7 +730,7 @@
         if (!oEventPr) {
             oEventPr = {
                 "name": this.GetTriggerName(),
-                "target": oField.GetFormApi(),
+                "target": this.GetEventTarget(),
                 "rc": true
             }
         }

@@ -1481,6 +1481,8 @@ var editor;
 					t.handlers.trigger("asc_onAdvancedOptions", c_oAscAdvancedOptionsID.CSV, new AscCommon.asc_CAdvancedOptions(cp));
 				} else {
 					AscCommon.loadFileContent(data, function(httpRequest) {
+						if (t._isFullSdkLoadFailed)
+							return;
 						if (httpRequest && httpRequest.response) {
 							let data = httpRequest.response;
 							applyBuffer(new Uint8Array(data));

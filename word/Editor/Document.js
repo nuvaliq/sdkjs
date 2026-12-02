@@ -3244,6 +3244,8 @@ CDocument.prototype.RecalculateWithParams = function(oRecalcData, isForceStrictR
 };
 CDocument.prototype.RecalculateByChanges = function(arrChanges, nStartIndex, nEndIndex, isForceStrictRecalc, nNoTimerPageIndex)
 {
+	this.DocumentOutline.Update();
+
 	this.private_ClearSearchOnRecalculate();
 
 	// Обновляем позицию курсора

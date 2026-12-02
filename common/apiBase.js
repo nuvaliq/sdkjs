@@ -54,6 +54,7 @@
 	{
 		this.editorId      = editorId;
 		this.isLoadFullApi = false;
+		this._isFullSdkLoadFailed = false;
         this.modulesCount  = 0;
 		this.modulesLoaded = 0;
 		this.openResult    = null;
@@ -305,18 +306,28 @@
 
 		AscCommon.loadSdk(this._editorNameById(), function()
 		{
+			if (t._isFullSdkLoadFailed)
+				return;
 			t.isLoadFullApi = true;
 
 			t._onEndLoadSdk();
 			t.onEndLoadDocInfo();
 		}, function(err) {
+			if (t._isFullSdkLoadFailed)
+				return;
+			if (err === "sdk-execution-incomplete") {
+				t._onFullSdkLoadFailed();
+				return;
+			}
 			t.sendEvent("asc_onError", Asc.c_oAscError.ID.LoadingScriptError, c_oAscError.Level.Critical);
 		});
 
 		this._loadModules();
 
 		const noop = function () { };
-		AscCommon.loadChartStyles(noop, function (err) {
+		AscCommon.loadChartStyles(noop, function () {
+			if (t._isFullSdkLoadFailed)
+				return;
 			t.sendEvent("asc_onError", Asc.c_oAscError.ID.LoadingScriptError, c_oAscError.Level.NoCritical);
 		});
 		/**
@@ -457,6 +468,35 @@
 				t.asc_addRestriction(Asc.c_oAscRestrictionType.OnlySignatures);
 		});
 	};
+	baseEditorsApi.prototype._onFullSdkLoadFailed = function()
+	{
+		this._isFullSdkLoadFailed = true;
+		this._ignoreCurrentConnectionLoadEvents = true;
+		this.isRefreshInProgress = false;
+		this.advancedOptionsAction = AscCommon.c_oAscAdvancedOptionsAction.None;
+		this.documentLoadGeneration = (this.documentLoadGeneration || 0) + 1;
+		this.wopiRefreshRequestId = (this.wopiRefreshRequestId || 0) + 1;
+		this.openResult = null;
+		this.openFileCryptBinary = null;
+
+		// Isolate cleanup and diagnostic callbacks so they cannot suppress the open error.
+		try { this.endOpenAction(); } catch (e) {}
+		try { this.endDisconnectAction(); } catch (e) {}
+		try { this.endServerIdWaitAction(); } catch (e) {}
+		if (!this.isDocumentLoadComplete) {
+			try { this._finishPluginQueuePause(false); } catch (e) {}
+		}
+		try { AscCommon.sendClientLog("error", "sdk-execution-incomplete", this); } catch (e) {}
+
+		var prevCoApi = this.CoAuthoringApi;
+		if (AscCommon.CDocsCoApi)
+			this.CoAuthoringApi = new AscCommon.CDocsCoApi();
+		if (prevCoApi && prevCoApi.disconnect) {
+			try { prevCoApi.disconnect(c_oCloseCode.quiet); } catch (e) {}
+		}
+		this.sendEvent("asc_onError", c_oAscError.ID.ConvertationOpenError, c_oAscError.Level.Critical);
+	};
+
 	baseEditorsApi.prototype._correctEmbeddedWork = function()
 	{
 		let body = document.getElementById("viewport");
@@ -572,6 +612,8 @@
 	};
 	baseEditorsApi.prototype._onErrorLoadModule = function()
 	{
+		if (this._isFullSdkLoadFailed)
+			return;
 		this.sendEvent("asc_onError", Asc.c_oAscError.ID.LoadingScriptError, c_oAscError.Level.Critical);
 	};
 	baseEditorsApi.prototype._isLoadedModules = function()
@@ -620,6 +662,8 @@
 	};
 	baseEditorsApi.prototype.asc_setDocInfo                  = function(oDocInfo)
 	{
+		if (this._isFullSdkLoadFailed)
+			return;
 		var oldInfo = this.DocInfo;
 		if (oDocInfo)
 		{
@@ -864,18 +908,16 @@
 	 */
 	baseEditorsApi.prototype.sync_EndAction                  = function(type, id, actionRestriction)
 	{
-		if (type !== c_oAscAsyncActionType.Empty)
-			this.sendEvent('asc_onEndAction', type, id);
-		//console.log("asc_onEndAction: type = " + type + " id = " + id);
-
-		if (c_oAscAsyncActionType.BlockInteraction === type)
-		{
-			this.decrementCounterLongAction();
-		}
-		if (undefined !== actionRestriction)
-		{
-			AscCommon.CollaborativeEditing.Set_GlobalLock(false);
-			this.decrementCounterActionRestriction();
+		try {
+			if (type !== c_oAscAsyncActionType.Empty)
+				this.sendEvent('asc_onEndAction', type, id);
+		} finally {
+			if (c_oAscAsyncActionType.BlockInteraction === type)
+				this.decrementCounterLongAction();
+			if (undefined !== actionRestriction) {
+				AscCommon.CollaborativeEditing.Set_GlobalLock(false);
+				this.decrementCounterActionRestriction();
+			}
 		}
 	};
 	baseEditorsApi.prototype.asc_setViewMode                 = function()
@@ -1421,6 +1463,8 @@
 	// Open
 	baseEditorsApi.prototype.asc_LoadDocument                    = function(isRepeat)
 	{
+		if (this._isFullSdkLoadFailed)
+			return;
 		// Change state type (to opening)
 		this.advancedOptionsAction = AscCommon.c_oAscAdvancedOptionsAction.Open;
 
@@ -1487,6 +1531,8 @@
 	};
 	baseEditorsApi.prototype.openFileCryptCallback               = function (stream)
 	{
+		if (this._isFullSdkLoadFailed)
+			return;
 		if (!this.isLoadFullApi)
 		{
 			this.openFileCryptBinary = stream;
@@ -1845,6 +1891,8 @@
 	// get permissions
 	baseEditorsApi.prototype.asc_getEditorPermissions            = function()
 	{
+		if (this._isFullSdkLoadFailed)
+			return;
 		AscCommon.sendClientLog("debug", AscCommon.getClientInfoString("getEditorPermissions", performance.now()), this);
 		this._coAuthoringInit();
 	};
@@ -1951,6 +1999,8 @@
 	// CoAuthoring
 	baseEditorsApi.prototype._coAuthoringInit                    = function()
 	{
+		if (this._isFullSdkLoadFailed)
+			return;
 		this.initCollaborativeEditing();
 		
 		var t = this;
@@ -3527,6 +3577,8 @@
 	 * @param {Asc.asc_CDocInfo} docInfo
 	 */
 	baseEditorsApi.prototype.asc_refreshFile = function (docInfo) {
+		if (this._isFullSdkLoadFailed)
+			return;
 		if (this._flushPdfEndActions)
 			this._flushPdfEndActions();
 		this._pausePluginQueueForRefresh();
@@ -3583,6 +3635,8 @@
 		return this.documentIsWopi || this.asc_checkNeedCallback('asc_onRequestRefreshFile');
 	}
 	baseEditorsApi.prototype.onRefreshFile = function () {
+		if (this._isFullSdkLoadFailed)
+			return;
 		let t = this;
 		this._pausePluginQueueForRefresh();
 		if (!this.isDocumentLoadComplete) {
@@ -3640,6 +3694,8 @@
 		}
 	}
 	baseEditorsApi.prototype.reopenFileWithReconnection = function(docInfo) {
+		if (this._isFullSdkLoadFailed)
+			return;
 		this._pausePluginQueueForRefresh();
 		this._runAbortScope(function() {
 			this._ignoreCurrentConnectionLoadEvents = false;
@@ -3814,6 +3870,8 @@
 	};
 	baseEditorsApi.prototype.onEndLoadFile = function(result)
 	{
+		if (this._isFullSdkLoadFailed)
+			return;
 		if (result)
 		{
 			this.openResult = result;
@@ -6365,6 +6423,8 @@
 
 	baseEditorsApi.prototype.asc_openDocumentFromBytes = function(data)
 	{
+		if (this._isFullSdkLoadFailed)
+			return;
 		let file = new AscCommon.OpenFileResult();
 		file.data = data;
 		file.bSerFormat = AscCommon.checkStreamSignature(file.data, AscCommon.c_oSerFormat.Signature);

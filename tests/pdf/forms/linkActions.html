@@ -1,0 +1,91 @@
+<!doctype html>
+<html>
+<head>
+	<meta charset="UTF-8">
+	<title>PDF link actions test</title>
+	<script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.6.0/jquery.min.js"></script>
+	<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/qunit/2.16.0/qunit.css">
+	<script src="https://cdnjs.cloudflare.com/ajax/libs/qunit/2.16.0/qunit.js"></script>
+	<script src="https://cdnjs.cloudflare.com/ajax/libs/xregexp/3.2.0/xregexp-all.min.js"></script>
+	<script>
+		QUnit.config.autostart = false;
+		window.AscNotLoadAllScript = true;
+	</script>
+	<script src="../../../develop/sdkjs/word/scripts.js"></script>
+	<script>
+		window.sdk_scripts.forEach(function (item) {
+			document.write('<script src="' + item + '"><\/script>');
+		});
+	</script>
+</head>
+<body>
+	<div id="qunit"></div>
+	<div id="qunit-fixture"></div>
+	<div id="editor_sdk" style="position:relative;width:1000px;height:700px">
+		<div id="pdf-test-host" style="position:absolute;inset:0"></div>
+	</div>
+	<script>
+		// Use a real viewer so navigation, form editing and image actions keep their normal dependencies.
+		$(function () {
+			AscFonts.g_fontApplication.Init();
+			const api = new Asc.PDFEditorApi({'id-view': 'pdf-test-host'});
+			const info = new Asc.asc_CDocInfo();
+			info.put_Id('link-actions-test');
+			info.put_Url('link-actions-test.pdf');
+			info.put_Format('pdf');
+			info.put_Title('link-actions-test.pdf');
+			info.put_OfflineApp(true);
+			api.DocInfo = info;
+			api.User = new AscCommon.asc_CUser();
+			api.User.setId('local');
+			api.User.setUserName('Local');
+			api.ServerImagesWaitComplete = api.ServerIdWaitComplete = true;
+			api.asc_setPdfViewer(true);
+			api.asc_setRestriction(Asc.c_oAscRestrictionType.OnlyForms);
+
+			let data = '%PDF-1.4\n';
+			const objects = [
+				'<< /Type /Catalog /Pages 2 0 R >>',
+				'<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>',
+				'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> >>',
+				'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> >>'
+			];
+			const offsets = [0];
+			objects.forEach(function (object, index) {
+				offsets.push(data.length);
+				data += (index + 1) + ' 0 obj\n' + object + '\nendobj\n';
+			});
+			const xref = data.length;
+			data += 'xref\n0 5\n0000000000 65535 f \n';
+			offsets.slice(1).forEach(function (offset) {
+				data += String(offset).padStart(10, '0') + ' 00000 n \n';
+			});
+			data += 'trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n' + xref + '\n%%EOF\n';
+
+			let loaded = false;
+			const timeout = setTimeout(function () {
+				if (loaded)
+					return;
+				QUnit.test('PDF test document loads', function (assert) { assert.ok(false, 'Viewer load timed out'); });
+				QUnit.start();
+			}, 30000);
+			api.asc_registerCallback('asc_onDocumentContentReady', function () {
+				if (loaded)
+					return;
+				loaded = true;
+				clearTimeout(timeout);
+				window.AscTest = {Editor: api, CreatePdfDocument: function () { return api.getPDFDoc(); }};
+				const script = document.createElement('script');
+				script.src = 'linkActions.js';
+				script.onload = function () { setTimeout(function () { QUnit.start(); }, 0); };
+				script.onerror = function () {
+					QUnit.test('PDF test script loads', function (assert) { assert.ok(false, 'Test script failed to load'); });
+					QUnit.start();
+				};
+				document.head.appendChild(script);
+			});
+			api.openDocument({data: new TextEncoder().encode(data)});
+		});
+	</script>
+</body>
+</html>

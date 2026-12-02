@@ -11575,21 +11575,22 @@
 		this.Dark   = new CColor(R_dark, G_dark, B_dark, 255);
 	};
 
-	function loadScript(url, onSuccess, onError)
+	function loadScript(url, onSuccess, onError, requireFullSdkCompletion)
 	{
 		if (window["NATIVE_EDITOR_ENJINE"] === true || window["native"] !== undefined)
 		{
-			onSuccess();
+			if (typeof onSuccess === "function")
+				onSuccess();
 			return;
 		}
 
 		if (window["AscDesktopEditor"] && window["local_load_add"])
 		{
 			var _context = {
-				"completeLoad": function ()
-								{
-									return onSuccess();
-								}
+				"completeLoad": function () {
+					if (typeof onSuccess === "function")
+						return onSuccess();
+				}
 			};
 			window["local_load_add"](_context, "sdk-all-from-min", url);
 			var _ret_param = window["AscDesktopEditor"]["LoadJS"](url);
@@ -11597,7 +11598,8 @@
 				window["local_load_remove"](url);
 			if (_ret_param == 1)
 			{
-				setTimeout(onSuccess, 1);
+				if (typeof onSuccess === "function")
+					setTimeout(onSuccess, 1);
 				return;
 			}
 			else if (_ret_param == 2)
@@ -11605,21 +11607,45 @@
 		}
 
 		var backoff = new AscCommon.Backoff(AscCommon.g_oBackoffDefaults);
-		loadScriptWithBackoff(backoff, url, onSuccess, onError);
+		loadScriptWithBackoff(backoff, url, onSuccess, onError, requireFullSdkCompletion);
 	}
 
-	function loadScriptWithBackoff(backoff, url, onSuccess, onError){
+	function loadScriptWithBackoff(backoff, url, onSuccess, onError, requireFullSdkCompletion)
+	{
 		var script = document.createElement('script');
+		var settled = false;
+		function settle() {
+			if (settled)
+				return false;
+			settled = true;
+			script.onload = script.onerror = null;
+			return true;
+		}
+
 		script.type = 'text/javascript';
 		script.src = url;
-		script.onload = onSuccess;
+		script.onload = function(event) {
+			if (!settle())
+				return;
+			if (requireFullSdkCompletion === true && script["ascSdkExecutionComplete"] !== true) {
+				if (typeof onError === "function")
+					onError("sdk-execution-incomplete");
+				return;
+			}
+			if (typeof onSuccess === "function")
+				onSuccess.call(this, event);
+		};
 		script.onerror = function() {
-			backoff.attempt(onError, function() {
-				loadScriptWithBackoff(backoff, url, onSuccess, onError);
+			if (!settle())
+				return;
+			backoff.attempt(function() {
+				if (typeof onError === "function")
+					onError();
+			}, function() {
+				loadScriptWithBackoff(backoff, url, onSuccess, onError, requireFullSdkCompletion);
 			});
 		};
 
-		// Fire the loading
 		document.head.appendChild(script);
 	}
 
@@ -11627,16 +11653,13 @@
 	{
 		if (window['AscNotLoadAllScript'])
 		{
-			onSuccess();
+			if (typeof onSuccess === "function")
+				onSuccess();
+			return;
 		}
-		else
-		{
-			if (scriptDirectory) {
-				loadScript(scriptDirectory + 'sdk-all.js', onSuccess, onError);
-			} else {
-				loadScript('./../../../../sdkjs/' + sdkName + '/sdk-all.js', onSuccess, onError);
-			}
-		}
+
+		var directory = scriptDirectory || './../../../../sdkjs/' + sdkName + '/';
+		loadScript(directory + 'sdk-all.js', onSuccess, onError, true);
 	}
 
 	function loadChartStyles(onSuccess, onError) {

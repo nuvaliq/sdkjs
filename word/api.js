@@ -9382,6 +9382,8 @@ background-repeat: no-repeat;\
 				var cp = {'codepage': AscCommon.c_oAscCodePageNone, 'encodings': AscCommon.getEncodingParams()};
 				if (data && typeof Blob !== 'undefined' && typeof FileReader !== 'undefined') {
 					AscCommon.loadFileContent(data, function(httpRequest) {
+						if (t._isFullSdkLoadFailed)
+							return;
 						if (httpRequest && httpRequest.response) {
 							cp['data'] = httpRequest.response;
 							t.sendEvent("asc_onAdvancedOptions", c_oAscAdvancedOptionsID.TXT, new AscCommon.asc_CAdvancedOptions(cp));

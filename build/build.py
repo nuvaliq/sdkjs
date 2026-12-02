@@ -154,7 +154,7 @@ def apply_defines(content, defines):
     return content
 
 
-def concat_files(files, dest, header, defines=None, iife=False):
+def concat_files(files, dest, header, defines=None, iife=False, mark_sdk_execution=False):
     """Concatenate JS source files into dest, prepending the license header.
     If iife=True, wrap the concatenated body in `(function(window, undefined){ ... })(window);`.
     If defines is given, apply window.AscCommon.* value replacements via regex.
@@ -168,6 +168,9 @@ def concat_files(files, dest, header, defines=None, iife=False):
             parts.append(f.read())
             parts.append('\n')
     if iife:
+        if mark_sdk_execution:
+            parts.append('if (typeof document !== "undefined" && document && document.currentScript) { '
+                         'document.currentScript["ascSdkExecutionComplete"] = true; }\n')
         parts.append('})(window);\n')
 
     content = ''.join(parts)
@@ -184,7 +187,8 @@ def build_sdk(name, sdk, license_text, defines, args):
     min_files, common_files = get_files(sdk, mobile=args.mobile, desktop=args.desktop)
     print(f'Building {name}...')
     concat_files(min_files,    os.path.join(out_dir, 'sdk-all-min.js'), license_text, defines)
-    concat_files(common_files, os.path.join(out_dir, 'sdk-all.js'),     license_text, defines, iife=True)
+    concat_files(common_files, os.path.join(out_dir, 'sdk-all.js'),     license_text, defines,
+                 iife=True, mark_sdk_execution=True)
 
 
 def deploy_assets():
