@@ -1567,6 +1567,12 @@ background-repeat: no-repeat;\
 		if (!_callbacks.hasOwnProperty(name))
 			_callbacks[name] = [];
 		_callbacks[name].push(callback);
+		if (name === 'asc_onError' && this._fontLoadError)
+			this._flushFontLoadError();
+	};
+	asc_docs_api.prototype._hasFontErrorCallback = function()
+	{
+		return !!(_callbacks['asc_onError'] && _callbacks['asc_onError'].length);
 	};
 
 	asc_docs_api.prototype.asc_unregisterCallback = function(name, callback)

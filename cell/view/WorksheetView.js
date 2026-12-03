@@ -13251,6 +13251,11 @@ function isAllowPasteLink(pastedWb) {
 		if (window["NATIVE_EDITOR_ENJINE"] || this.getSelectionDialogMode()) {
 			return oSelectionMathInfo;
 		}
+		let selection = this.model.selectionRange || this.model.copySelection;
+		if (!selection) {
+			callback && callback(oSelectionMathInfo);
+			return oSelectionMathInfo;
+		}
 
 		let t = this;
 		let oAsyncSelectionMathInfo = t.asyncOperations && t.asyncOperations[asyncOperationsTypes["mathInfo"]];
@@ -13261,7 +13266,7 @@ function isAllowPasteLink(pastedWb) {
 		}
 
 		let action = function (stopFunc, props) {
-			let _ranges = props && props.ranges ? props.ranges : t.model.selectionRange.ranges;
+			let _ranges = props && props.ranges ? props.ranges : selection.ranges;
 			let _oExistCells = props && props.oExistCells ? props.oExistCells : new Map();
 			let _oSelectionMathInfo = props.oSelectionMathInfo;
 
@@ -13386,7 +13391,7 @@ function isAllowPasteLink(pastedWb) {
 			let sum = _props.sum;
 			if (1 < _oSelectionMathInfo.count && 0 < _oSelectionMathInfo.countNumbers) {
 				// We should return in format of active cell
-				var activeCell = t.model.selectionRange.activeCell;
+				var activeCell = selection.activeCell;
 				var numFormat = t.model.getRange3(activeCell.row, activeCell.col,
 					activeCell.row, activeCell.col).getNumFormat();
 				if (Asc.c_oAscNumFormatType.Time === numFormat.getType()) {
@@ -13409,7 +13414,7 @@ function isAllowPasteLink(pastedWb) {
 		};
 
 		let nLargeArea = 3000000;
-		let selectionSize = this.model.selectionRange.getSize();
+		let selectionSize = selection.getSize();
 		if (selectionSize > nLargeArea) {
 			if (!t.asyncOperations) {
 				t.asyncOperations = {};
@@ -13433,7 +13438,7 @@ function isAllowPasteLink(pastedWb) {
 			oAsyncSelectionMathInfo.props.oSelectionMathInfo = oSelectionMathInfo;
 			oAsyncSelectionMathInfo.props.sum = 0;
 			let cloneRanges = [];
-			this.model.selectionRange.ranges.forEach(function (item) {
+			selection.ranges.forEach(function (item) {
 				cloneRanges.push(item.clone());
 			});
 			oAsyncSelectionMathInfo.props.ranges = cloneRanges;
@@ -14122,6 +14127,10 @@ function isAllowPasteLink(pastedWb) {
 		Asc.editor.addMacroStepData("SelectDrawing", this.objectRender.getSelectedGraphicObjects().slice());
     };
     WorksheetView.prototype.setSelection = function (range, onlyCells) {
+		var targetSelection = this.model.selectionRange || this.model.copySelection;
+		if (!targetSelection) {
+			return;
+		}
     	if (!Array.isArray(range)) {
     		range = [AscCommonExcel.Range.prototype.createFromBBox(this.model, range)];
 		}
@@ -14135,25 +14144,25 @@ function isAllowPasteLink(pastedWb) {
 			if (type === c_oAscSelectionType.RangeCells || type === c_oAscSelectionType.RangeCol ||
 				type === c_oAscSelectionType.RangeRow || type === c_oAscSelectionType.RangeMax) {
 				if (bFirst) {
-					this.model.selectionRange.clean();
+					targetSelection.clean();
 					bFirst = false;
 				} else {
-					this.model.selectionRange.addRange();
+					targetSelection.addRange();
 				}
-				this.model.selectionRange.getLast().assign2(bbox);
+				targetSelection.getLast().assign2(bbox);
 			}
 		}
 		if (!bFirst) {
-			this.model.selectionRange.update();
+			targetSelection.update();
 		}
 
-		this._fixSelectionOfMergedCells(null, onlyCells);
+		this._fixSelectionOfMergedCells(null, onlyCells, targetSelection);
 		this.updateSelectionWithSparklines();
 
 		this._updateSelectionNameAndInfo();
 		this._scrollToRange();
     };
-    WorksheetView.prototype.setActiveCell = function (cell) {
+    WorksheetView.prototype.setActiveCell = function (cell, scrollRange) {
 		this.cleanSelection();
 
 		this.model.selectionRange.setActiveCell(cell.row, cell.col);
@@ -14162,7 +14171,7 @@ function isAllowPasteLink(pastedWb) {
 		this._fixSelectionOfMergedCells(null, valid);
 		this.updateSelectionWithSparklines();
 		this._updateSelectionNameAndInfo();
-		this._scrollToRange();
+		this._scrollToRange(scrollRange);
 	};
 
 	WorksheetView.prototype.changeSelectionStartPoint = function (x, y, isCoord, isCtrl) {
@@ -14427,7 +14436,7 @@ function isAllowPasteLink(pastedWb) {
     };
 
 	WorksheetView.prototype.checkSelectionSparkline = function () {
-		if (!this.getSelectionShape() && !this.getCellEditMode()) {
+		if (!this.getSelectionShape() && !this.getCellEditMode() && this.model.selectionRange) {
 			var cell = this.model.selectionRange.activeCell;
 			var mc = this.model.getMergedByCell(cell.row, cell.col);
 			var c1 = mc ? mc.c1 : cell.col;
@@ -14458,6 +14467,11 @@ function isAllowPasteLink(pastedWb) {
 			let t = this;
 			let from = oRange.getLast(), to = this.model.selectionRange.getLast().clone();
 			let onApplyFormatPainterCallback = function (isSuccess) {
+				if (c_oAscFormatPainterState.kOff === t.workbook.Api.getFormatPainterState() ||
+					t.workbook.Api.getFormatPainterData() !== oData) {
+					return;
+				}
+
 				// Clear selection
 				t.cleanSelection();
 
@@ -15180,16 +15194,17 @@ function isAllowPasteLink(pastedWb) {
 
 			changedRange.normalize();
 
+			const isVertical = (1 === t.fillHandleDirection);
 			let applyFillHandleCallback = function (res) {
 				if (res) {
 					// Autofill cells
-					let oCanPromote = range.canPromote(/*bCtrl*/ctrlPress, /*bVertical*/(1 === t.fillHandleDirection), nIndex);
+					let oCanPromote = range.canPromote(/*bCtrl*/ctrlPress, /*bVertical*/isVertical, nIndex);
 					if (null != oCanPromote) {
 						History.Create_NewPoint();
 						History.StartTransaction();
 
 						AscCommonExcel.executeInR1C1Mode(false, function () {
-							range.promote(/*bCtrl*/ctrlPress, /*bVertical*/(1 === t.fillHandleDirection), nIndex, oCanPromote);
+							range.promote(/*bCtrl*/ctrlPress, /*bVertical*/isVertical, nIndex, oCanPromote);
 							// Call the recalculation function for formatted table headers
 							t.model.checkChangeTablesContent(arn);
 							let api = t.getApi();
@@ -19190,14 +19205,36 @@ function isAllowPasteLink(pastedWb) {
 		startTransaction();
 
 		let dynamicSelectionRange = null;
-		let isFormula = this._isFormula(val);
+		const rawValText = AscCommonExcel.getFragmentsText(val);
+		let valText = rawValText;
+		let _numFormat;
+		if (c && c.getCompiledStyleCustom) {
+			let _cellStyle = c.getCompiledStyleCustom(false, true, false);
+			if (_cellStyle && _cellStyle.num) {
+				_numFormat = AscCommon.oNumFormatCache.get(_cellStyle.num.getFormat());
+			}
+		} else {
+			_numFormat = c && c.getNumFormat && c.getNumFormat();
+		}
+		let _isTextFormat = Boolean(_numFormat && ((_numFormat.getType && _numFormat.getType() === Asc.c_oAscNumFormatType.Text) || (_numFormat.isTextFormat && _numFormat.isTextFormat())));
+		const pivotTable = c && c.worksheet && c.worksheet.getPivotTable ? c.worksheet.getPivotTable(c.bbox.c1, c.bbox.r1) : null;
+		const isSingleCellRange = (range) => Boolean(range && range.bbox && (range.bbox.isOneCell() || t._isMergedCells(range.bbox)));
+		let _isSingleCellTextFormat = !pivotTable && _isTextFormat && isSingleCellRange(c);
+		if (ctrlKey && _isSingleCellTextFormat) {
+			_isSingleCellTextFormat = isSingleCellRange(t.getSelectedRange());
+			if (_isSingleCellTextFormat) {
+				t.model._getCellNoEmpty(c.bbox.r1, c.bbox.c1, function (cell) {
+					if (cell && cell.formulaParsed && cell.formulaParsed.ref && !cell.formulaParsed.ref.isOneCell()) {
+						_isSingleCellTextFormat = false;
+					}
+				});
+			}
+		}
+		let isFormula = !_isSingleCellTextFormat && this._isFormula(val);
 
 		let newFP, parseResult;
 		let isFormulaFromVal;
 
-		let valText = val[0].getFragmentText();
-		let _numFormat = c && c.getNumFormat && c.getNumFormat();
-		let _isTextFormat = _numFormat && _numFormat.getType && _numFormat.getType() === Asc.c_oAscNumFormatType.Text;
 		let canConverToFormula = !_isTextFormat && this.canConverToFormula(valText);
 		let cellWithFormula = new AscCommonExcel.CCellWithFormula(this.model, bbox.r1, bbox.c1);
 
@@ -19206,7 +19243,7 @@ function isAllowPasteLink(pastedWb) {
 			parseResult = new AscCommonExcel.ParseResult();
 			// todo add backlight when choosing Ref/Range
 			if (newFP.parse(AscCommonExcel.oFormulaLocaleInfo.Parse, AscCommonExcel.oFormulaLocaleInfo.DigitSep, parseResult)
-				|| !(parseResult.error !== c_oAscError.ID.FrmlParenthesesCorrectCount)) {
+				|| parseResult.error === c_oAscError.ID.FrmlParenthesesCorrectCount) {
 				if ((newFP.outStack.length === 1 && newFP.outStack[0].type === AscCommonExcel.cElementType.number)
 					|| (newFP.outStack.length === 2 && newFP.outStack[0].type === AscCommonExcel.cElementType.number &&
 						newFP.outStack[1].type === AscCommonExcel.cElementType.operator && newFP.outStack[1].name === "un_minus")) {
@@ -19214,13 +19251,13 @@ function isAllowPasteLink(pastedWb) {
 					isFormula = false;
 				} else {
 					valText = "=" + valText;
-					val[0].setFragmentText(valText);
 					isFormulaFromVal = true;
 					isFormula = true;
 				}
 			}
 		}
 
+		let formulaText = valText;
 		if (isFormula) {
 			let needReparse = isFormulaFromVal;
 			let calculateResult = new AscCommonExcel.CalculateResult(true);
@@ -19239,11 +19276,25 @@ function isAllowPasteLink(pastedWb) {
 				}
 			}
 
+			if (parseResult.correctedFormula) {
+				const correctedFormula = parseResult.correctedFormula;
+				newFP.Formula = correctedFormula;
+				parseResult = new AscCommonExcel.ParseResult([], []);
+				if (!newFP.parse(AscCommonExcel.oFormulaLocaleInfo.Parse, AscCommonExcel.oFormulaLocaleInfo.DigitSep, parseResult)) {
+					this.model.workbook.handlers.trigger("asc_onError", parseResult.error, c_oAscError.Level.NoCritical);
+					endTransaction();
+					return;
+				}
+				newFP.Formula = correctedFormula;
+				formulaText = "=" + correctedFormula;
+			}
+
 			// we check for new links to external data
 			if (parseResult.externalReferenesNeedAdd) {
 				t.model.workbook.addExternalReferencesAfterParseFormulas(parseResult.externalReferenesNeedAdd);
 				// then we parse the formula again to obtain the correct outStack and external link indexes
-				newFP = new AscCommonExcel.parserFormula(valText.substring(1), cellWithFormula, this.model);
+				newFP = new AscCommonExcel.parserFormula(formulaText.substring(1), cellWithFormula, this.model);
+				parseResult = new AscCommonExcel.ParseResult([], []);
 				if (!newFP.parse(AscCommonExcel.oFormulaLocaleInfo.Parse, AscCommonExcel.oFormulaLocaleInfo.DigitSep, parseResult)) {
 					this.model.workbook.handlers.trigger("asc_onError", parseResult.error, c_oAscError.Level.NoCritical);
 					endTransaction();
@@ -19269,7 +19320,8 @@ function isAllowPasteLink(pastedWb) {
 							return;
 						}
 					}
-					val[0].setFragmentText("=" + newFP.Formula);
+					valText = "=" + newFP.Formula;
+					formulaText = valText;
 				}
 				if (AscCommonExcel.bIsSupportDynamicArrays) {
 					if (notReplaceDefaultSingle && notReplaceDefaultSingle !== newFP.Formula) {
@@ -19311,15 +19363,6 @@ function isAllowPasteLink(pastedWb) {
 				// refInfo = {cannoChangeFormulaArray: true|false, applyByArray: true|false, ctrlKey: true|false, dynamicRange: range}
 
 				let canAutoExpand, refInfo;
-				if (parseResult.error === c_oAscError.ID.FrmlParenthesesCorrectCount) {
-					// parse again with correct amount of parentheses
-					newFP = new AscCommonExcel.parserFormula(newFP.getFormula(), cellWithFormula, this.model);
-					if (!newFP.parse(AscCommonExcel.oFormulaLocaleInfo.Parse, AscCommonExcel.oFormulaLocaleInfo.DigitSep, parseResult)) {
-						this.model.workbook.handlers.trigger("asc_onError", parseResult.error, c_oAscError.Level.NoCritical);
-						endTransaction();
-						return;
-					}
-				}
 				canAutoExpand = newFP.findRefByOutStack(true);
 				refInfo = canAutoExpand ? ws.dynamicArrayManager.getRefDynamicInfo(newFP, calculateResult) : false;
 				if (refInfo) {
@@ -19346,7 +19389,6 @@ function isAllowPasteLink(pastedWb) {
 
 		}
 
-		const pivotTable = c.worksheet.getPivotTable(c.bbox.c1, c.bbox.r1);
 		// if there is a formula use setValue, otherwise setValue2
 		if (isFormula) {
 			if (pivotTable) {
@@ -19371,14 +19413,14 @@ function isAllowPasteLink(pastedWb) {
 			//ws.dynamicArrayManager.applyChangedArrayList();
 
 			if (applyByArray)
-				this.workbook.MacrosAddData(AscDFH.historydescription_Spreadsheet_SetCellFormula, AscCommonExcel.getFragmentsText(val));
+				this.workbook.MacrosAddData(AscDFH.historydescription_Spreadsheet_SetCellFormula, valText);
 			else
-				this.workbook.MacrosAddData(AscDFH.historydescription_Spreadsheet_SetCellValue, AscCommonExcel.getFragmentsText(val));
+				this.workbook.MacrosAddData(AscDFH.historydescription_Spreadsheet_SetCellValue, valText);
 			
 			// set the value to the selected range
 			if (ctrlEnterWithDynamicArray) {
-				var _formula = new AscCommonExcel.parserFormula(AscCommonExcel.getFragmentsText(val).substr(1), null, t.model);
-				if (_formula.parse(true)) {
+				var _formula = new AscCommonExcel.parserFormula(formulaText.substr(1), null, t.model);
+				if (_formula.parse(AscCommonExcel.oFormulaLocaleInfo.Parse, AscCommonExcel.oFormulaLocaleInfo.DigitSep)) {
 					var _selection = t.model.getSelection();
 					var activeCell = _selection.activeCell;
 					var selectionRange = t.getSelectedRange();
@@ -19387,12 +19429,21 @@ function isAllowPasteLink(pastedWb) {
 						if (cell.ws.isUserProtectedRangesIntersectionCell(cell)) {
 							return;
 						}
+						if (cell.getNumFormat().isTextFormat()) {
+							if (false == t.model.workbook.bUndoChanges && false == t.model.workbook.bRedoChanges) {
+								t.model.dynamicArrayManager.changeCell(cell);
+							}
+							cell.setValue(rawValText, function (r) {
+								if (!r) ret = r;
+							}, null, undefined, null, null);
+							return;
+						}
 						
 						_formula.isParsed = false;
 						_formula.outStack = [];
-						_formula.parse(true);
+						_formula.parse(AscCommonExcel.oFormulaLocaleInfo.Parse, AscCommonExcel.oFormulaLocaleInfo.DigitSep);
 						var offset = new AscCommon.CellBase(cell.nRow - activeCell.row, cell.nCol - activeCell.col);
-						var _val = "=" + _formula.changeOffset(offset, null, true).assembleLocale(AscCommonExcel.cFormulaLocaleInfo, true, true);
+						var _val = "=" + _formula.changeOffset(offset, null, true).assembleLocale(AscCommonExcel.cFormulaFunctionToLocale, true, true);
 						
 						var cellFormula = new AscCommonExcel.parserFormula(_val.substr(1), new AscCommonExcel.CCellWithFormula(t.model, cell.nRow, cell.nCol), t.model);
 						if (cellFormula.parse(AscCommonExcel.oFormulaLocaleInfo.Parse, AscCommonExcel.oFormulaLocaleInfo.DigitSep)) {
@@ -19432,7 +19483,7 @@ function isAllowPasteLink(pastedWb) {
 					}
 				}
 			} else {
-				c.setValue(AscCommonExcel.getFragmentsText(val), function (r) {
+				c.setValue(valText, function (r) {
 					ret = r;
 				}, null, applyByArray ? bbox : ((!applyByArray && ctrlKey) ? null : undefined), null, AscCommonExcel.bIsSupportDynamicArrays && (dynamicSelectionRange || beforeSpillRange) ? {range: dynamicSelectionRange, beforeSpillRange: beforeSpillRange} : null);
 			}

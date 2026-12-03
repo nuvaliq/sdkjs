@@ -1244,6 +1244,9 @@
   };
 
   WorkbookView.prototype._onSelectionRangeChanged = function (val) {
+      if (this._selectionRangeChangedSuspended) {
+          return;
+      }
       if (this.isFormulaEditMode && !this.isWizardMode) {
           this.skipHelpSelector = true;
           this.cellEditor.changeCellText(val);
@@ -1899,14 +1902,22 @@
 
   // Autofill handling
   WorkbookView.prototype._onChangeFillHandle = function(x, y, callback, tableIndex) {
-    var ws = this.getWorksheet();
+    var ws = this.controller && this.controller._getFillHandleWorksheet();
+    if (!ws) {
+      return;
+    }
     var d = ws.changeSelectionFillHandle(x, y, tableIndex);
     asc_applyFunction(callback, d);
   };
 
   // End of autofill handling
   WorkbookView.prototype._onChangeFillHandleDone = function(x, y, ctrlPress) {
-    var ws = this.getWorksheet();
+    var ws = this.controller && this.controller._getFillHandleWorksheet();
+    if (!ws || !ws.activeFillHandle) {
+      this.controller && this.controller._cancelFillHandle();
+      return;
+    }
+    this.controller._finishFillHandle();
     ws.applyFillHandle(x, y, ctrlPress);
   };
 
@@ -2197,7 +2208,8 @@
       var enterOptions = new AscCommonExcel.CEditorEnterOptions();
       enterOptions.focus = null;
       enterOptions.eventPos = event;
-      this._onEditCell(enterOptions);
+      var action = this.controller.mouseDblClickAction;
+      this._onEditCell(enterOptions, undefined, action && action.dispatched ? action : undefined);
     }
   };
 
@@ -2208,7 +2220,7 @@
 		}
 	};
 
-  WorkbookView.prototype._onEditCell = function (enterOptions, callback) {
+  WorkbookView.prototype._onEditCell = function (enterOptions, callback, mouseDblClickAction) {
     var t = this;
 
     // Global lock check
@@ -2267,6 +2279,15 @@
     };
 
     var doEdit = function (success) {
+		if (mouseDblClickAction) {
+			if (!t.controller._isMouseDblClickValid(mouseDblClickAction)) {
+				return;
+			}
+			t.controller._cancelMouseDblClick();
+			if (t.controller.isResizeMode || !t.canEdit()) {
+				return;
+			}
+		}
 		if (!success) {
 			return;
 		}
@@ -2292,6 +2313,15 @@
 	  needBlurFunc && needBlurFunc();
 	  this.handlers.trigger("asc_onError", c_oAscError.ID.ProtectedRangeByOtherUser, c_oAscError.Level.NoCritical);
 	  return;
+	}
+	if (mouseDblClickAction) {
+		if (ws.model.getSheetProtection() &&
+			ws.model.getSheetProtection(Asc.c_oAscSheetProtectType.selectLockedCells) &&
+			ws.model.getSheetProtection(Asc.c_oAscSheetProtectType.selectUnlockedCells)) {
+			this.controller._cancelMouseDblClick();
+			return;
+		}
+		mouseDblClickAction.waitingEdit = true;
 	}
     ws.checkProtectRangeOnEdit([checkRange], doEdit, null, needBlurFunc);
   };
@@ -2471,7 +2501,20 @@
   };
 
   WorkbookView.prototype._onSelectAllByRange = function() {
-    this.getWorksheet()._selectAllByRange();
+    var ws = this.getWorksheet();
+    this._prepareSelectionDialogRange(ws);
+    ws._selectAllByRange();
+    if (this.selectionDialogMode) {
+      var externalMode = this.externalSelectionController.getExternalFormulaEditMode();
+      this._onSelectionRangeChanged(ws.getSelectionRangeValue(externalMode, externalMode, externalMode));
+    }
+  };
+
+  WorkbookView.prototype._prepareSelectionDialogRange = function(ws) {
+    if (this.selectionDialogMode && !ws.model.selectionRange) {
+      ws.model.selectionRange = ws.model.copySelection.clone();
+    }
+    return ws.model.selectionRange;
   };
 
   WorkbookView.prototype._onShowCellEditorCursor = function() {
@@ -2595,6 +2638,10 @@
       }
     }
 
+    this.controller && this.controller._getFillHandleWorksheet(index);
+    if (index !== this.wsActive && this.controller) {
+      this.controller._cancelMouseDblClick();
+    }
     if (index !== wb.getActive()) {
       wb.setActive(index);
     }
@@ -2682,6 +2729,10 @@
       }
     }
     this.wsViews = oNewWsViews;
+    this.controller && this.controller._getFillHandleWorksheet();
+    if (this.controller) {
+      this.controller._isMouseDblClickValid(this.controller.mouseDblClickAction, false);
+    }
     var wsActive = this.model.getActive();
 
     var newActiveWs = this.wsViews[wsActive];
@@ -2807,6 +2858,9 @@
 	};
 
 	WorkbookView.prototype.setCellEditMode = function(mode) {
+		if (mode && this.controller) {
+			this.controller._cancelMouseDblClick();
+		}
 		this.isCellEditMode = !!mode;
 		if (!this.isCellEditMode) {
 			this.setWizardMode(false);
@@ -3613,6 +3667,9 @@
       if (newSelectionDialogMode === this.selectionDialogMode) {
           return;
       }
+	  if (newSelectionDialogMode && this.controller) {
+		  this.controller._cancelMouseDblClick();
+	  }
 
       this._setSelectionDialogType(selectionDialogType);
       var drawSelection = false;
@@ -5359,6 +5416,7 @@
 		this.model.convertEquationToMath(oEquation, isAll);
 	};
 	WorkbookView.prototype.removeHandlersList = function () {
+		this.controller && this.controller._cancelMouseDblClick();
 		var eventList = ["changeSheetViewSettings", "cleanCellCache", "changeWorksheetUpdate", "changeDocument",
 			"showWorksheet", "setSelection", "getSelectionState", "setSelectionState", "drawWS", "scrollToTopLeftCell",
 			"showDrawingObjects", "setCanUndo", "setCanRedo", "setDocumentModified", "updateWorksheetByModel",
@@ -5625,9 +5683,9 @@
 
 	WorkbookView.prototype.SelectSearchElement = function (Id) {
 		if (!this.SearchEngine) {
-			return;
+			return false;
 		}
-		this.SearchEngine.Select(Id, true);
+		return this.SearchEngine.Select(Id, true);
 	};
 
 	WorkbookView.prototype.inFindResults = function (ws, row, col) {
@@ -7033,30 +7091,60 @@
 	};
 	CDocumentSearchExcel.prototype.Select = function (nId) {
 		let elem = this.Elements[nId];
-		if (elem) {
-			let ws = this.wb.getWorksheet();
+		if (!elem) {
+			return false;
+		}
+
+		let dialogMode = this.wb.selectionDialogMode;
+		if (dialogMode && this.wb.isCellEditMode && this.wb.isFormulaEditMode &&
+			!this.wb.cellEditor.canEnterCellRange()) {
+			return false;
+		}
+		let previousChangingSelection = this.changingSelection;
+		let previousSuspended = this.wb._selectionRangeChangedSuspended;
+		let ws;
+		if (dialogMode) {
+			this.wb._selectionRangeChangedSuspended = true;
+		}
+		try {
+			ws = this.wb.getWorksheet();
 			if (elem.index !== ws.model.index) {
 				this.wb.model.handlers.trigger('undoRedoHideSheet', elem.index);
+				if (dialogMode && this.wb.model.getActive() !== elem.index) {
+					return false;
+				}
 				ws = this.wb.getWorksheet(elem.index);
 			}
 
-			if (ws) {
-				this.changingSelection = true;
-				let range = new Asc.Range(elem.col, elem.row, elem.col, elem.row);
-				let selection = ws.model.getSelection();
-				let ar = selection.getLast();
-				//options.findInSelection ? ws.setActiveCell(result) : ws.setSelection(range);
-				if (ar.contains(elem.col, elem.row)) {
-					let activeCell =  new AscCommon.CellBase(elem.row, elem.col);
-					ws.setActiveCell(activeCell);
-				} else {
-					ws.setSelection(range);
+			if (!ws) {
+				return false;
+			}
+			this.changingSelection = true;
+			let range = new Asc.Range(elem.col, elem.row, elem.col, elem.row);
+			let selection = dialogMode ? this.wb._prepareSelectionDialogRange(ws) : ws.model.getSelection();
+			let ar = selection.getLast();
+			if (ar.contains(elem.col, elem.row)) {
+				if (dialogMode) {
+					selection.activeCellId = selection.ranges.length - 1;
 				}
-				this.changingSelection = false;
-
-				this.SetCurrent(nId);
+				let activeCell = new AscCommon.CellBase(elem.row, elem.col);
+				ws.setActiveCell(activeCell, dialogMode ? range : undefined);
+			} else {
+				ws.setSelection(range);
+			}
+			this.changingSelection = previousChangingSelection;
+			this.SetCurrent(nId);
+		} finally {
+			this.changingSelection = previousChangingSelection;
+			if (dialogMode) {
+				this.wb._selectionRangeChangedSuspended = previousSuspended;
 			}
 		}
+		if (dialogMode && this.wb.selectionDialogMode) {
+			let externalMode = this.wb.externalSelectionController.getExternalFormulaEditMode();
+			this.wb._onSelectionRangeChanged(ws.getSelectionRangeValue(externalMode, externalMode, externalMode));
+		}
+		return true;
 	};
 	CDocumentSearchExcel.prototype.SetCurrent = function (nId) {
 		this.CurId = undefined !== nId ? nId : -1;

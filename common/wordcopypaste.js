@@ -2768,14 +2768,25 @@ function sendImgUrls(api, images, callback, bNotShowError, token) {
     "id": api.documentId, "c": "imgurls", "userid": api.documentUserId, "saveindex": g_oDocumentUrls.getMaxIndex(),
     "tokenDownload": token, "data": images
   };
-  if (!api.isOpenedFrameEditor) {
-      api.sync_StartAction(Asc.c_oAscAsyncActionType.BlockInteraction, Asc.c_oAscAsyncAction.LoadImage);
+  var generation = api.documentLoadGeneration;
+  var blockInteraction = !api.isOpenedFrameEditor;
+  var finished = false;
+
+  function finishUpload() {
+    if (finished)
+      return false;
+    finished = true;
+    api._removePendingPluginPasteCancel(finishUpload);
+    if (api.fCurCallback === onResponse)
+      api.fCurCallback = null;
+    if (blockInteraction)
+      api.sync_EndAction(Asc.c_oAscAsyncActionType.BlockInteraction, Asc.c_oAscAsyncAction.LoadImage);
+    return true;
   }
 
-  api.fCurCallback = function (input) {
-    if (!api.isOpenedFrameEditor) {
-        api.sync_EndAction(Asc.c_oAscAsyncActionType.BlockInteraction, Asc.c_oAscAsyncAction.LoadImage);
-    }
+  function onResponse(input) {
+    if (!finishUpload() || generation !== api.documentLoadGeneration)
+      return;
     var nError = c_oAscError.ID.No;
     var data;
     if (null != input && "imgurls" == input["type"]) {
@@ -2807,7 +2818,16 @@ function sendImgUrls(api, images, callback, bNotShowError, token) {
       }
     }
     callback(data);
-  };
+  }
+
+  if (blockInteraction)
+    api.sync_StartAction(Asc.c_oAscAsyncActionType.BlockInteraction, Asc.c_oAscAsyncAction.LoadImage);
+  if (generation !== api.documentLoadGeneration) {
+    finishUpload();
+    return;
+  }
+  api.fCurCallback = onResponse;
+  api._addPendingPluginPasteCancel(finishUpload);
   if (api.frameManager.isFrameEditor()) {
 	  api.frameManager.sendLoadImages(images, token, bNotShowError);
     return;
@@ -8446,6 +8466,75 @@ PasteProcessor.prototype =
 		return loader.ReadSlide(0);
 	},
 
+	_uploadClipboardImages: function (images, callback) {
+		var api = this.api;
+		var helper = AscCommon.g_specialPasteHelper;
+		if (api.editorId !== AscCommon.c_oEditorId.Word || api.isPdfEditor() ||
+			!AscCommon.g_clipboardBase.PasteFlag || helper.specialPasteStart ||
+			this.doNotInsertInDoc || this.bNested || this.pasteInExcel ||
+			window["AscDesktopEditor"] || window["NATIVE_EDITOR_ENJINE"] || window["IS_NATIVE_EDITOR"] ||
+			(AscCommon.EncryptionWorker && AscCommon.EncryptionWorker.isCryptoImages())) {
+			AscCommon.sendImgUrls(api, images, callback, true);
+			return;
+		}
+
+		var generation = api.documentLoadGeneration;
+		var document = api.WordControl.m_oLogicDocument;
+		var source = helper.specialPasteData.data1;
+		var finished = false;
+		var cancel = function () {
+			if (finished)
+				return;
+			finished = true;
+			api._removePendingPluginPasteCancel(cancel);
+			if (helper.Api === api && api.WordControl.m_oLogicDocument === document &&
+				helper.specialPasteData.data1 === source) {
+				helper.doNotShowButton = true;
+				helper.Paste_Process_End();
+			}
+		};
+		function upload(prepared) {
+			if (finished)
+				return;
+			if (api.documentLoadGeneration !== generation || api.WordControl.m_oLogicDocument !== document ||
+				helper.specialPasteData.data1 !== source) {
+				cancel();
+				return;
+			}
+			AscCommon.sendImgUrls(api, prepared, function (data) {
+				if (finished)
+					return;
+				finished = true;
+				api._removePendingPluginPasteCancel(cancel);
+				callback(data);
+			}, true);
+		}
+
+		api._addPendingPluginPasteCancel(cancel);
+		if (typeof window.fetch !== "function" || typeof FileReader === "undefined" ||
+			!images.some(function (src) { return src.indexOf("blob:") === 0; })) {
+			upload(images);
+			return;
+		}
+		Promise.all(images.map(function (src) {
+			if (src.indexOf("blob:") !== 0)
+				return src;
+			return Promise.resolve().then(function () {
+				return window.fetch(src);
+			}).then(function (response) {
+				return response.ok ? response.blob() : Promise.reject();
+			}).then(function (blob) {
+				return new Promise(function (resolve, reject) {
+					var reader = new FileReader();
+					reader.onload = function () { resolve(reader.result); };
+					reader.onerror = reader.onabort = reject;
+					reader.readAsDataURL(blob);
+				});
+			}).catch(function () {
+				return src;
+			});
+		})).then(upload);
+	},
 	_Prepeare: function (node, fCallback) {
 		var oThis = this;
 		if (true === this.bUploadImage || true === this.bUploadFonts || this.pasteTextIntoList) {
@@ -8478,7 +8567,7 @@ PasteProcessor.prototype =
 				}
 			}
 			if (aImagesToDownload.length > 0) {
-				AscCommon.sendImgUrls(oThis.api, aImagesToDownload, function (data) {
+				this._uploadClipboardImages(aImagesToDownload, function (data) {
 					var image_map = {};
 					var isError = false;
 					for (var i = 0, length = Math.min(data.length, aImagesToDownload.length); i < length; ++i) {
@@ -8499,7 +8588,7 @@ PasteProcessor.prototype =
 						oThis.api.sendEvent("asc_onError", c_oAscError.ID.CanNotPasteImage, c_oAscError.Level.NoCritical);
 					}
 					fCallback(aPrepeareFonts, image_map);
-				}, true);
+				});
 			} else {
 				fCallback(aPrepeareFonts, this.oImages);
 			}

@@ -5226,4 +5226,218 @@ $(function () {
 		assert.strictEqual(oWsFrom.mergeManager.get(autofillRange).all.length > 0, true, "ToRange must be merged" );
 		clearData(0,0,5,1);
 	});
+
+	function withFillGesture(run) {
+		const view = api.wb;
+		const originalActive = wb.getActiveWs();
+		const originalController = view.controller;
+		const originalTrigger = wb.handlers.trigger;
+		const source = wb.createWorksheet(null, 'Fill gesture source');
+		const other = wb.createWorksheet(null, 'Fill gesture survivor');
+		const sourceView = view.getWorksheet(source.getIndex());
+		const otherView = view.getWorksheet(other.getIndex());
+		const controller = new AscCommonExcel.asc_CEventsController();
+		wb.setActive(source.getIndex());
+		view.wsActive = source.getIndex();
+		view.controller = controller;
+		controller.view = view;
+		controller.element = document.createElement('canvas');
+		controller.hasCursor = true;
+		controller._getCoordinates = function (event) { return {x: event.x || 0, y: event.y || 0}; };
+		controller.scroll = function () {};
+		for (const sheet of [sourceView, otherView]) {
+			sheet.visibleRange = getRange(0, 0, 20, 20);
+			sheet.cellsLeft = sheet.cellsTop = 0;
+			sheet._getColLeft = function (index) { return index * 10; };
+			sheet._getRowTop = function (index) { return index * 10; };
+			sheet._findColUnderCursor = function (x) { return {col: Math.floor(x / 10)}; };
+			sheet._findRowUnderCursor = function (y) { return {row: Math.floor(y / 10)}; };
+			sheet._calcRangeOffset = function () { return null; };
+		}
+		controller._onMouseMove = function () {};
+		controller.gotFocus = function () {};
+		controller.showCellEditorCursor = function () {};
+		controller.canEdit = function () { return true; };
+		controller.getCellEditMode = function () { return false; };
+		controller.getSelectionDialogMode = function () { return false; };
+		controller.targetInfo = {target: AscCommonExcel.c_oTargetType.FillHandle};
+		controller.handlers = {trigger: function (name, ...args) {
+			if (name === 'changeFillHandle') return view._onChangeFillHandle(...args);
+			if (name === 'changeFillHandleDone') return view._onChangeFillHandleDone(...args);
+		}};
+		wb.handlers.trigger = function (name, ...args) {
+			if (name === 'updateWorksheetByModel') view.updateWorksheetByModel();
+			return originalTrigger.call(this, name, ...args);
+		};
+		const event = {button: 0, detail: 1, ctrlKey: false, metaKey: false,
+			preventDefault: function () {}};
+		try {
+			run({view, source, other, sourceView, otherView, controller, event});
+		} finally {
+			if (controller._cancelFillHandle) controller._cancelFillHandle();
+			wb.handlers.trigger = originalTrigger;
+			for (const sheet of [source, other]) {
+				if (wb.getWorksheetById(sheet.getId())) wb.removeWorksheet(sheet.getIndex());
+			}
+			wb.setActive(originalActive.getIndex());
+			view.wsActive = originalActive.getIndex();
+			view.controller = originalController;
+			view.updateWorksheetByModel();
+		}
+	}
+
+	QUnit.module('Fill gesture lifecycle');
+	function fillSurvivorData(sheet) {
+		return [sheet.getCell3(0, 0).getValue(), sheet.getCell3(0, 1).getFormula(),
+			sheet.getCell3(0, 1).getValue()];
+	}
+	function getFillRemovalControl() {
+		let control;
+		withFillGesture(function ({source, other}) {
+			source.getRange4(0, 0).fillData([['1'], ['2']]);
+			other.getRange4(0, 0).fillData([['99', "='Fill gesture source'!A1"]]);
+			const before = AscCommon.History.Points.length;
+			new AscCommonExcel.UndoRedoWorkbook(wb).Redo(AscCH.historyitem_Workbook_SheetRemove,
+				{index: source.getIndex(), sheetId: source.getId()}, null, wb);
+			control = {data: fillSurvivorData(other),
+				historyAdded: AscCommon.History.Points.length - before};
+		});
+		return control;
+	}
+	QUnit.test('fill gesture control removal without dragging', function (assert) {
+		const control = getFillRemovalControl();
+		assert.strictEqual(control.data[0], '99', 'Unrelated data survives deletion');
+		assert.ok(control.data[1].includes('#REF!'), 'Deletion invalidates its dependent formula');
+	});
+	for (const horizontal of [false, true]) {
+		for (const expanded of [false, true]) {
+		QUnit.test('fill gesture cancels when replay removes its worksheet ' +
+			(horizontal ? 'horizontally' : 'vertically') + (expanded ? ' after movement' : ' before movement'), function (assert) {
+			const fillRemovalControl = getFillRemovalControl();
+			withFillGesture(function ({source, other, sourceView, otherView, controller, event}) {
+				source.getRange4(0, 0).fillData(horizontal ? [['1', '2']] : [['1'], ['2']]);
+				source.selectionRange.ranges = [getRange(0, 0, horizontal ? 1 : 0, horizontal ? 0 : 1)];
+				other.getRange4(0, 0).fillData([['99', "='Fill gesture source'!A1"]]);
+				const beforeRemoval = AscCommon.History.Points.length;
+				controller._onMouseDown(event);
+				assert.ok(sourceView.activeFillHandle, 'A real fill start creates the range');
+				if (expanded) {
+					controller._changeFillHandle({x: horizontal ? 35 : 5, y: horizontal ? 5 : 35});
+					assert.strictEqual(sourceView.fillHandleDirection, horizontal ? 0 : 1, 'Real movement sets direction');
+					assert.strictEqual(horizontal ? sourceView.activeFillHandle.c2 : sourceView.activeFillHandle.r2,
+						3, 'Real movement expands the preview');
+				}
+				assert.strictEqual(otherView.activeFillHandle, null, 'The surviving view starts without a range');
+				new AscCommonExcel.UndoRedoWorkbook(wb).Redo(AscCH.historyitem_Workbook_SheetRemove,
+					{index: source.getIndex(), sheetId: source.getId()}, null, wb);
+				assert.strictEqual(wb.getActiveWs(), other, 'Replay selects the surviving worksheet');
+				assert.strictEqual(controller.isFillHandleMode, false, 'Replay cancels before mouseup');
+				const historyPoints = AscCommon.History.Points.length;
+				controller._changeFillHandle({x: 5, y: 35});
+				assert.strictEqual(otherView.activeFillHandle, null, 'Movement cannot start a range on the survivor');
+				controller._onWindowMouseUp(event);
+				controller._onMouseUp(event);
+				assert.strictEqual(other.getCell3(0, 0).getValue(), '99', 'Survivor data is unchanged');
+				assert.strictEqual(otherView.activeFillHandle, null, 'No range is inherited');
+				assert.strictEqual(AscCommon.History.Points.length, historyPoints, 'Cancelled events add no history');
+				assert.deepEqual(fillSurvivorData(other), fillRemovalControl.data, 'Data matches control deletion');
+				assert.strictEqual(AscCommon.History.Points.length - beforeRemoval,
+					fillRemovalControl.historyAdded, 'History matches control deletion');
+			});
+		});
+		}
+	}
+
+	for (const allowed of [true, false]) {
+		QUnit.test('fill gesture preserves deferred lock ' + (allowed ? 'approval' : 'refusal'), function (assert) {
+			withFillGesture(function ({source, sourceView, controller, event}) {
+				source.getRange4(0, 0).fillData([['1'], ['2']]);
+				source.selectionRange.ranges = [getRange(0, 0, 0, 1)];
+				controller._onMouseDown(event);
+				controller._changeFillHandle({x: 5, y: 35});
+				let releaseLock;
+				sourceView._isLockedCells = function (range, subtype, callback) { releaseLock = callback; };
+				controller._onMouseUp(event);
+				assert.strictEqual(controller.isFillHandleMode, false, 'The pointer gesture has ended');
+				assert.strictEqual(sourceView.fillHandleDirection, 1, 'Pending application retains direction');
+				assert.strictEqual(source.getCell3(2, 0).getValue(), '', 'The lock has not resolved');
+				assert.strictEqual(typeof releaseLock, 'function', 'The real application requested a lock');
+				releaseLock(allowed);
+				controller._onWindowMouseUp(event);
+				assert.strictEqual(source.getCell3(2, 0).getValue(), allowed ? '3' : '', 'Third value');
+				assert.strictEqual(source.getCell3(3, 0).getValue(), allowed ? '4' : '', 'Fourth value');
+				assert.strictEqual(sourceView.activeFillHandle, null, 'Application cleans its own range');
+			});
+		});
+	}
+
+	QUnit.test('fill gesture survives replay removing another worksheet', function (assert) {
+		withFillGesture(function ({view, source, other, otherView, controller, event}) {
+			wb.setActive(other.getIndex());
+			view.wsActive = other.getIndex();
+			other.getRange4(0, 0).fillData([['1'], ['2']]);
+			other.selectionRange.ranges = [getRange(0, 0, 0, 1)];
+			controller._onMouseDown(event);
+			controller._changeFillHandle({x: 5, y: 35});
+			const previousIndex = other.getIndex();
+			new AscCommonExcel.UndoRedoWorkbook(wb).Redo(AscCH.historyitem_Workbook_SheetRemove,
+				{index: source.getIndex(), sheetId: source.getId()}, null, wb);
+			assert.strictEqual(other.getIndex(), previousIndex - 1, 'Survivor index changes');
+			assert.strictEqual(controller.isFillHandleMode, true, 'Owner remains valid');
+			controller._onMouseUp(event);
+			assert.strictEqual(other.getCell3(2, 0).getValue(), '3', 'Third value is filled');
+			assert.strictEqual(other.getCell3(3, 0).getValue(), '4', 'Fourth value is filled');
+		});
+	});
+
+	QUnit.test('fill gesture cancellation keeps the direction of an earlier pending application', function (assert) {
+		withFillGesture(function ({view, source, sourceView, controller, event}) {
+			source.getRange4(0, 0).fillData([['1'], ['2']]);
+			source.selectionRange.ranges = [getRange(0, 0, 0, 1)];
+			controller._onMouseDown(event);
+			controller._changeFillHandle({x: 5, y: 35});
+			let releaseLock;
+			sourceView._isLockedCells = function (range, subtype, callback) { releaseLock = callback; };
+			controller._onMouseUp(event);
+			assert.strictEqual(typeof releaseLock, 'function', 'The first fill waits for its lock');
+			controller._onMouseDown(event);
+			controller._changeFillHandle({x: 5, y: 55});
+			view._onChangeFillHandle(5, 55);
+			wb.setActive(wb.getWorksheetById(source.getId()).getIndex() + 1);
+			view.updateWorksheetByModel();
+			assert.strictEqual(controller.isFillHandleMode, false, 'The second gesture is cancelled');
+			releaseLock(true);
+			assert.strictEqual(source.getCell3(2, 0).getValue(), '3', 'First fill remains vertical');
+			assert.strictEqual(source.getCell3(3, 0).getValue(), '4', 'First fill reaches its original destination');
+			assert.strictEqual(source.getCell3(0, 1).getValue(), '', 'No horizontal write occurs');
+		});
+	});
+
+	QUnit.test('fill gesture does not revive after reversing the same sheet removal', function (assert) {
+		withFillGesture(function ({view, source, sourceView, controller, event}) {
+			source.getRange4(0, 0).fillData([['1'], ['2']]);
+			source.selectionRange.ranges = [getRange(0, 0, 0, 1)];
+			controller._onMouseDown(event);
+			controller._changeFillHandle({x: 5, y: 35});
+			const data = {index: source.getIndex(), sheetId: source.getId(), sheet: source};
+			const replay = new AscCommonExcel.UndoRedoWorkbook(wb);
+			replay.Redo(AscCH.historyitem_Workbook_SheetRemove, data, null, wb);
+			replay.Undo(AscCH.historyitem_Workbook_SheetRemove, data, null, wb);
+			wb.setActive(source.getIndex());
+			view.wsActive = source.getIndex();
+			const restored = view.getWorksheet(source.getIndex());
+			for (const name of ['visibleRange', 'cellsLeft', 'cellsTop', '_getColLeft', '_getRowTop',
+				'_findColUnderCursor', '_findRowUnderCursor', '_calcRangeOffset']) {
+				restored[name] = sourceView[name];
+			}
+			controller._changeFillHandle({x: 5, y: 35});
+			controller._onMouseUp(event);
+			assert.strictEqual(source.getCell3(2, 0).getValue(), '', 'Old gesture adds no values after Undo');
+			assert.strictEqual(controller.isFillHandleMode, false, 'Undo does not revive the gesture');
+			controller._onMouseDown(event);
+			controller._changeFillHandle({x: 5, y: 35});
+			controller._onMouseUp(event);
+			assert.strictEqual(source.getCell3(2, 0).getValue(), '3', 'New gesture fills the restored model');
+		});
+	});
 });

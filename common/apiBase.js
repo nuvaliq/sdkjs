@@ -312,6 +312,7 @@
 
 			t._onEndLoadSdk();
 			t.onEndLoadDocInfo();
+			t._flushFontLoadError();
 		}, function(err) {
 			if (t._isFullSdkLoadFailed)
 				return;
@@ -601,7 +602,7 @@
 	baseEditorsApi.prototype._loadModules = function()
 	{
 		this.modulesCount = 1;
-		AscFonts.load(this, this._onSuccessLoadModule.bind(this), this._onErrorLoadModule.bind(this));
+		AscFonts.load(this, this._onSuccessLoadModule.bind(this), this._onErrorLoadFonts.bind(this));
 		//AscCommon.zlib_load(this._onSuccessLoadModule.bind(this), this._onErrorLoadModule.bind(this));
 	};
 	baseEditorsApi.prototype._onSuccessLoadModule = function()
@@ -615,6 +616,60 @@
 		if (this._isFullSdkLoadFailed)
 			return;
 		this.sendEvent("asc_onError", Asc.c_oAscError.ID.LoadingScriptError, c_oAscError.Level.Critical);
+	};
+	baseEditorsApi.prototype._onErrorLoadFonts = function(error)
+	{
+		if (this._fontLoadErrorReceived)
+			return;
+		this._fontLoadErrorReceived = true;
+		function safeFailure(value)
+		{
+			value = value || {};
+			var result = {
+				stage: ['script', 'fetch', 'compile', 'init'].indexOf(value.stage) !== -1 ? value.stage : 'init',
+				reason: ['http', 'network', 'compile', 'init', 'script-load', 'unknown'].indexOf(value.reason) !== -1
+					? value.reason : 'unknown'
+			};
+			if (typeof value.httpStatus === 'number' && Math.floor(value.httpStatus) === value.httpStatus
+				&& value.httpStatus >= 100 && value.httpStatus <= 599)
+				result.httpStatus = value.httpStatus;
+			return result;
+		}
+		var diagnostic = safeFailure(error);
+		diagnostic.resource = error && ['fonts.js', 'fonts_ie.js', 'fonts.wasm'].indexOf(error.resource) !== -1
+			? error.resource : 'fonts.wasm';
+		if (error && error.initialFailure)
+			diagnostic.initialFailure = safeFailure(error.initialFailure);
+		this._fontLoadError = diagnostic;
+		this._flushFontLoadError();
+	};
+	baseEditorsApi.prototype._hasFontErrorCallback = function()
+	{
+		return false;
+	};
+	baseEditorsApi.prototype._flushFontLoadError = function()
+	{
+		if (!this._fontLoadError || !this.isLoadFullApi || this._fontLoadErrorTimer
+			|| !this._hasFontErrorCallback())
+			return;
+		var api = this;
+		this._fontLoadErrorTimer = setTimeout(function()
+		{
+			api._fontLoadErrorTimer = null;
+			if (!api._fontLoadError || !api.isLoadFullApi || !api._hasFontErrorCallback())
+				return;
+			var diagnostic = api._fontLoadError;
+			api._fontLoadError = null;
+			try
+			{
+				AscCommon.sendClientLog('error', JSON.stringify(diagnostic), api);
+			}
+			catch (error)
+			{
+				// Reporting must not prevent the host from completing its failed attempt.
+			}
+			api.sendEvent('asc_onError', Asc.c_oAscError.ID.LoadingFontError, c_oAscError.Level.Critical, diagnostic);
+		}, 0);
 	};
 	baseEditorsApi.prototype._isLoadedModules = function()
 	{

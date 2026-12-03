@@ -7870,12 +7870,23 @@ CT_pivotTableDefinition.prototype._getLayoutByCellItem = function(r, len, item, 
 };
 CT_pivotTableDefinition.prototype.updateSelection = function(wsView) {
 	var ws = this.worksheet;
-	var activeCell = ws.selectionRange.activeCell;
+	var selectionRange = ws.getSelection();
+	var activeCell = selectionRange && selectionRange.activeCell;
+	if (!activeCell) {
+		return;
+	}
 	if (!this.contains(activeCell.col, activeCell.row)) {
 		var pivotRange = this.getRange();
 		var selection = new Asc.Range(pivotRange.c1, pivotRange.r1, pivotRange.c1, pivotRange.r1);
-		wsView.setSelection(selection);
-		wsView.workbook._onWSSelectionChanged();
+		if (ws.copySelection && ws.selectionRange) {
+			wsView.cleanSelection();
+			ws.copySelection.assign2(selection);
+			wsView._fixSelectionOfMergedCells(null, false, ws.copySelection);
+			wsView._drawSelection();
+		} else {
+			wsView.setSelection(selection);
+			wsView.workbook._onWSSelectionChanged();
+		}
 		History.SetSelectionRedo(selection);
 	}
 };
@@ -8753,6 +8764,9 @@ CT_pivotTableDefinition.prototype.getMaxSubtotalR = function(fields) {
  * @param {number} dataIndex
  */
 CT_pivotTableDefinition.prototype.getDefaultSubtotalItemIndex = function(items, itemIndex, fields, dataIndex, r) {
+	if (itemIndex === null) {
+		return null;
+	}
 	let maxSubtotalR = this.getMaxSubtotalR(fields);
 	if (r < maxSubtotalR) {
 		for (let i = itemIndex + 1; i < items.length; i += 1) {
@@ -8787,6 +8801,9 @@ CT_pivotTableDefinition.prototype.getItemsIndexesByItemFieldsMap = function(rowI
 		let minR = 0;
 		for (let i = 0; i < items.length; i += 1) {
 			const item = items[i];
+			if (item.t === Asc.c_oAscItemType.Grand || item.t === Asc.c_oAscItemType.Blank) {
+				continue;
+			}
 			if (item.getR() < minR) {
 				return null;
 			}

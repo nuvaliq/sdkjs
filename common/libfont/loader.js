@@ -45,6 +45,31 @@
 	window['AscFonts'].onError = null;
 	window['AscFonts'].maxLoadingIndex = 2; // engine (1+1)
 	window['AscFonts'].curLoadingIndex = 0;
+	var loadState = 'loading';
+	var engineResource = 'fonts.wasm';
+	window['AscFonts']['isEngineLoadComplete'] = function()
+	{
+		return loadState !== 'loading';
+	};
+
+	function clearLoadCallbacks()
+	{
+		delete window['AscFonts'].curLoadingIndex;
+		delete window['AscFonts'].maxLoadingIndex;
+		delete window['AscFonts'].api;
+		delete window['AscFonts'].onSuccess;
+		delete window['AscFonts'].onError;
+	}
+
+	window['AscFonts']['onEngineLoadError'] = function(error)
+	{
+		if (loadState !== 'loading')
+			return;
+		loadState = 'failed';
+		var callback = window['AscFonts'].onError;
+		clearLoadCallbacks();
+		callback && callback.call(window['AscFonts'], error);
+	};
 
 	window['AscFonts'].allocate = function(size)
 	{
@@ -61,22 +86,33 @@
 		return { data : window['AscFonts'].allocate(size) };
 	};
 
-	window['AscFonts']['onLoadModule'] = function()
+	window['AscFonts']['onLoadModule'] = function(initialFailure)
 	{
+		if (loadState !== 'loading')
+			return;
 		++window['AscFonts'].curLoadingIndex;
 
 		if (window['AscFonts'].curLoadingIndex === window['AscFonts'].maxLoadingIndex)
 		{
-			onLoadFontsModule(window, undefined);
+			try
+			{
+				onLoadFontsModule(window, undefined);
+			}
+			catch (error)
+			{
+				var failure = { resource: engineResource, stage: 'init', reason: 'init' };
+				if (initialFailure)
+					failure.initialFailure = initialFailure;
+				window['AscFonts']['onEngineLoadError'](failure);
+				return;
+			}
 
+			loadState = 'ready';
 			window['AscFonts'].isEngineReady = true;
-			window['AscFonts'].onSuccess && window['AscFonts'].onSuccess.call(window['AscFonts'].api);
-
-			delete window['AscFonts'].curLoadingIndex;
-			delete window['AscFonts'].maxLoadingIndex;
-			delete window['AscFonts'].api;
-			delete window['AscFonts'].onSuccess;
-			delete window['AscFonts'].onError;
+			var callback = window['AscFonts'].onSuccess;
+			var api = window['AscFonts'].api;
+			clearLoadCallbacks();
+			callback && callback.call(api);
 		}
 	};
 
@@ -88,7 +124,9 @@
 
 		if (window["NATIVE_EDITOR_ENJINE"] === true || window["IS_NATIVE_EDITOR"] === true || window["native"] !== undefined)
 		{
-			window['AscFonts'].onSuccess && window['AscFonts'].onSuccess.call(window['AscFonts'].api);
+			loadState = 'ready';
+			clearLoadCallbacks();
+			onSuccess && onSuccess.call(api);
 			return;
 		}
 
@@ -105,10 +143,13 @@
 		}
 
 		var engine_name_ext = useWasm ? ".js" : "_ie.js";
+		engineResource = useWasm ? 'fonts.wasm' : 'fonts_ie.js';
 		var _onSuccess = function(){
 		};
 		var _onError = function(){
-			window['AscFonts'].onError();
+			window['AscFonts']['onEngineLoadError']({
+				resource: 'fonts' + engine_name_ext, stage: 'script', reason: 'script-load'
+			});
 		};
 
 		AscCommon.loadScript(url + "fonts" + engine_name_ext, _onSuccess, _onError);

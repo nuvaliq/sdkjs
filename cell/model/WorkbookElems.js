@@ -15541,7 +15541,7 @@ function RangeDataManagerElem(bbox, data)
 						let defnameArea3D = defnameFromWorkbook.parsedRef && defnameFromWorkbook.parsedRef.outStack && defnameFromWorkbook.parsedRef.outStack[0];
 						let defnameWorksheet = defnameArea3D && defnameArea3D.getWS && defnameArea3D.getWS();
 
-						let wsToSwitch = this.worksheets[defnameWorksheet.sName];
+						let wsToSwitch = defnameWorksheet && this.worksheets[defnameWorksheet.sName];
 
 						// we get all the listeners of this defname and rewrite the sheet to the one on which the listener is located
 						let defNameDepInfo = workbook && workbook.dependencyFormulas && workbook.dependencyFormulas.defNameListeners && workbook.dependencyFormulas.defNameListeners[defname.Name];

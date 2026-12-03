@@ -999,11 +999,21 @@
 
 			function getNames(defName) {
 				if (defName.ref && !defName.hidden && (defName.name.indexOf("_xlnm") < 0)) {
-					if (excludeErrorRefNames && defName.parsedRef && defName.parsedRef.outStack) {
+					if (excludeErrorRefNames && defName.parsedRef) {
+						if (!defName.parsedRef.isParsed) {
+							AscCommonExcel.executeInR1C1Mode(false, function () {
+								defName.parsedRef.parse(undefined, undefined, new AscCommonExcel.ParseResult());
+							});
+						}
+						if (!defName.parsedRef.isParsed) {
+							return;
+						}
 						var _stack = defName.parsedRef.outStack;
-						for (var i = 0; i < _stack.length; i++) {
-							if (_stack[i] && cElementType.error === _stack[i].type) {
-								return;
+						if (_stack) {
+							for (var i = 0; i < _stack.length; i++) {
+								if (_stack[i] && cElementType.error === _stack[i].type) {
+									return;
+								}
 							}
 						}
 					}
@@ -15687,7 +15697,10 @@
 							case c_oAscError.ID.FrmlWrongFunctionName:
 								break;
 							case c_oAscError.ID.FrmlParenthesesCorrectCount:
-								return this.setValueGetParsed("=" + newFP.getFormula(), callback, isCopyPaste, byRef);
+								if (parseResult.correctedFormula && parseResult.correctedFormula !== newFP.getFormula()) {
+									return this.setValueGetParsed("=" + parseResult.correctedFormula, callback, isCopyPaste, byRef, dynamicRangeProps);
+								}
+								// Fall through if there is no correction to try.
 							default :
 							{
 								var _pasteHelper = window['AscCommon'].g_specialPasteHelper;

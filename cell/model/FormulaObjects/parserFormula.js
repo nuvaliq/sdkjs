@@ -6291,6 +6291,7 @@ _func[cElementType.cell3D] = _func[cElementType.cell];
 
 		this.needAssemble = null;
 		this.needCorrect = null;
+		this.correctedFormula = null;
 	}
 
 	ParseResult.prototype.addAtOperator = function(start, end, type) {
@@ -7480,9 +7481,25 @@ function parserFormula( formula, parent, _ws ) {
 			return this.isParsed;
 		}
 
-		if(!parseResult){
-			parseResult = g_defParseResult;
+		const prevCa = this.ca;
+		this.is3D = false;
+		this.unknownOrCustomFunction = null;
+		let defNamesWithCa = null;
+		const failParse = () => {
+			this.outStack = [];
+			this.ca = prevCa;
+			this.is3D = false;
+			this.unknownOrCustomFunction = null;
+			this.isParsed = false;
+			return false;
+		};
+
+		this.outStack = [];
+		if (!parseResult) {
+			parseResult = ignoreErrors ? new ParseResult() : g_defParseResult;
 		}
+		parseResult.error = undefined;
+		parseResult.correctedFormula = null;
 		/*
 		 Formula parser implements algorithm for converting infix notation to postfix or Reverse Polish Notation.
 		 This simplifies calculation of formula result.
@@ -7491,8 +7508,7 @@ function parserFormula( formula, parent, _ws ) {
 
 		if (this.Formula.length >= AscCommon.c_oAscMaxFormulaLength) {
 			parseResult.setError(c_oAscError.ID.FrmlMaxLength);
-			this.outStack = [];
-			return false;
+			return failParse();
 		}
 
 		if (false) {
@@ -7913,13 +7929,12 @@ function parserFormula( formula, parent, _ws ) {
 						found_operator = cFormulaOperators[ph.operand_str].prototype;
 						parseResult.operand_expected = true;
 					} else {
+						parseResult.setError(c_oAscError.ID.FrmlWrongOperator);
 						if (ignoreErrors) {
 							return true;
-						} else {
-							parseResult.setError(c_oAscError.ID.FrmlWrongOperator);
-							t.outStack = [];
-							return false;
 						}
+						t.outStack = [];
+						return false;
 					}
 				}
 			}
@@ -8732,7 +8747,10 @@ function parserFormula( formula, parent, _ws ) {
 					t.ca = isRecursiveFormula(found_operand, t);
 				}
 				if (t.ca && defName && defName.parsedRef) {
-					defName.parsedRef.ca = t.ca;
+					if (!defNamesWithCa) {
+						defNamesWithCa = [];
+					}
+					defNamesWithCa.push(defName.parsedRef);
 				}
 			}
 
@@ -8861,7 +8879,7 @@ function parserFormula( formula, parent, _ws ) {
 				parseResult.operand_expected = false;
 				found_operand = null;
 			} else {
-				t.outStack.push(new cError(cErrorType.wrong_name));
+				t.outStack = [];
 				parseResult.setError(c_oAscError.ID.FrmlAnotherParsingError);
 				return t.isParsed = false;
 			}
@@ -8982,7 +9000,7 @@ function parserFormula( formula, parent, _ws ) {
 					if (ignoreErrors) {
 						setArgInfo();
 					}
-					return false;
+					return failParse();
 				}
 			} /* Left Parentheses*/ else if (parserHelp.isLeftParentheses.call(ph, this.Formula, ph.pCurrPos)) {
 				parseLeftParentheses();
@@ -9000,14 +9018,14 @@ function parserFormula( formula, parent, _ws ) {
 					if (ignoreErrors) {
 						setArgInfo();
 					}
-					return false;
+					return failParse();
 				}
 			}/*Comma & arguments union*/ else if (parserHelp.isComma.call(ph, this.Formula, ph.pCurrPos)) {
 				if (!parseCommaAndArgumentsUnion()) {
 					if (ignoreErrors) {
 						setArgInfo();
 					}
-					return false;
+					return failParse();
 				}
 			}/* Array */ else if (parserHelp.isLeftBrace.call(ph, this.Formula, ph.pCurrPos) || (AscCommonExcel.bIsSupportDynamicArrays && isSingleStartPos != null && parserHelp.isLeftBrace.call(ph, this.Formula, ph.pCurrPos + 1))) {
 				if (isSingleStartPos != null) {
@@ -9017,41 +9035,49 @@ function parserFormula( formula, parent, _ws ) {
 					if (ignoreErrors) {
 						setArgInfo();
 					}
-					return false;
+					return failParse();
 				}
 			}/* Operands*/ else {
 				if (!parseOperands()) {
 					if (ignoreErrors) {
 						setArgInfo();
 					}
-					return false;
+					return failParse();
 				}
 			}
 		}
 
 		setArgInfo();
 		if (parseResult.operand_expected) {
-			this.outStack = [];
 			parseResult.setError(c_oAscError.ID.FrmlOperandExpected);
-			return false;
+			return failParse();
 		}
-		var operand, parenthesesNotEnough = false;
+		var operand, missingParentheses = 0;
 		while (0 !== elemArr.length) {
 			operand = elemArr.pop();
 			if ('(' === operand.name) {
-				this.Formula += ")";
-				parenthesesNotEnough = true;
-			} else if ('(' === operand.name || ')' === operand.name) {
-				this.outStack = [];
+				missingParentheses++;
+			} else if (')' === operand.name) {
 				parseResult.setError(c_oAscError.ID.FrmlWrongCountParentheses);
-				return false;
+				return failParse();
 			} else {
 				this.outStack.push(operand);
 			}
 		}
-		if (parenthesesNotEnough) {
+		if (missingParentheses) {
 			parseResult.setError(c_oAscError.ID.FrmlParenthesesCorrectCount);
-			return this.isParsed = false;
+			if (parseResult !== g_defParseResult) {
+				parseResult.correctedFormula = this.Formula + ")".repeat(missingParentheses);
+			}
+			return failParse();
+		}
+
+		if (ignoreErrors && parseResult.error !== undefined) {
+			return failParse();
+		}
+
+		if (0 === this.outStack.length) {
+			return failParse();
 		}
 
 		if (bConditionalFormula && t.getParent() && t.getParent() instanceof AscCommonExcel.CCellWithFormula && !t.ca && !ignoreErrors) {
@@ -9088,7 +9114,13 @@ function parserFormula( formula, parent, _ws ) {
 			if (needAssemble) {
 				this.Formula = this.assemble();
 			}
-			if (isFoundImportFunctions && !parseResult.error) {
+			this.isParsed = true;
+			if (defNamesWithCa) {
+				for (let i = 0; i < defNamesWithCa.length; i++) {
+					defNamesWithCa[i].ca = true;
+				}
+			}
+			if (isFoundImportFunctions) {
 				//share external links
 				AscCommonExcel.importRangeLinksState.startBuildImportRangeLinks = true;
 				this.calculate();
@@ -9126,10 +9158,8 @@ function parserFormula( formula, parent, _ws ) {
 					AscCommonExcel.importRangeLinksState.importRangeLinks = null;
 				}
 			}
-			return this.isParsed = true;
-		} else {
-			return this.isParsed = false;
 		}
+		return this.isParsed;
 	};
 
 
@@ -9324,6 +9354,9 @@ function parserFormula( formula, parent, _ws ) {
 	};
 
 	parserFormula.prototype.findRefByOutStack = function (forceCheck) {
+		if (!this.isParsed) {
+			return false;
+		}
 		if (AscCommonExcel.bIsSupportDynamicArrays || forceCheck) {
 			// using outStack, look at all the arguments in the formulas and compare them with the arrayIndex positions for this formula
 			// go through the stack in the same order as .calculate method
@@ -9467,13 +9500,13 @@ function parserFormula( formula, parent, _ws ) {
 		}
 	};
 	parserFormula.prototype.calculate = function (opt_defName, opt_bbox, opt_offset, checkMultiSelect, opt_oCalculateResult, opt_pivotCallback, opt_check_dynamic) {
-		if (AscCommonExcel.g_LockCustomFunctionRecalculate && this.unknownOrCustomFunction) {
-			return;
-		}
-		if (this.outStack.length < 1) {
+		if (!this.isParsed || this.outStack.length < 1) {
 			this.value = new cError(cErrorType.wrong_name);
 			this._endCalculate();
 			return this.value;
+		}
+		if (AscCommonExcel.g_LockCustomFunctionRecalculate && this.unknownOrCustomFunction) {
+			return;
 		}
 		if (!opt_bbox && this.parent && this.parent.onFormulaEvent) {
 			opt_bbox = this.parent.onFormulaEvent(AscCommon.c_oNotifyParentType.GetRangeCell);

@@ -1535,4 +1535,51 @@ $(function () {
 	};
 
 	wb.dependencyFormulas.unlockRecal();
+
+	QUnit.test("Removing an external sheet tolerates a failed defined name", function (assert) {
+		const reference = new AscCommonExcel.ExternalReference();
+		reference.addSheetName("Removed", true);
+		reference.addSheetName("Kept", true);
+		reference.initWorksheetFromSheetDataSet("Removed");
+		reference.initWorksheetFromSheetDataSet("Kept");
+		reference.DefinedNames.push({Name: "BadExternalRange", RefersTo: "(A1", SheetId: 0});
+		reference.DefinedNames.push({Name: "ValidExternalRange", RefersTo: "Kept!$A$1", SheetId: 1});
+		const workbookDefNames = reference.initDefinedNamesInWorkbook(reference.DefinedNames);
+		for (let i = 0; i < workbookDefNames.length; i++) {
+			workbookDefNames[i].parsedRef.parse();
+		}
+
+		const dummyListenerCell = new AscCommonExcel.CCellWithFormula(wb.getWorksheet(0), 0, 0);
+		const dummyListenerFormula = new AscCommonExcel.parserFormula("1", dummyListenerCell, wb.getWorksheet(0));
+		const name3D = new AscCommonExcel.cName3D("ValidExternalRange", reference.worksheets.Removed, null, true);
+		dummyListenerFormula.outStack = [name3D];
+		let rebuiltDependencies = false;
+		dummyListenerFormula.isInDependencies = true;
+		dummyListenerFormula.buildDependencies = function () {
+			rebuiltDependencies = true;
+		};
+		const prevListener = wb.dependencyFormulas.defNameListeners["ValidExternalRange"];
+		wb.dependencyFormulas.defNameListeners["ValidExternalRange"] = {
+			listeners: { listener0: dummyListenerFormula }
+		};
+		try {
+			reference.removeSheetByName("Removed", wb);
+
+			assert.strictEqual(reference.getSheetByName("Removed"), null);
+			assert.strictEqual(reference.worksheets.Removed, undefined);
+			assert.strictEqual(reference.DefinedNames[0].RefersTo, "(A1");
+			assert.strictEqual(reference.DefinedNames[0].SheetId, null);
+			assert.strictEqual(reference.DefinedNames[1].SheetId, null);
+			assert.strictEqual(dummyListenerFormula.outStack[0].ws.sName, "Kept");
+			assert.strictEqual(dummyListenerFormula.isInDependencies, false);
+			assert.strictEqual(rebuiltDependencies, true);
+		} finally {
+			if (prevListener === undefined) {
+				delete wb.dependencyFormulas.defNameListeners["ValidExternalRange"];
+			} else {
+				wb.dependencyFormulas.defNameListeners["ValidExternalRange"] = prevListener;
+			}
+		}
+	});
+
 });

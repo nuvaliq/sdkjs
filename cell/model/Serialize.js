@@ -15021,7 +15021,7 @@
             //after the formula becomes shared, ref array of the second starts referencing the first cell
             //therefore when changing the second cell of two shared in _saveCellValueAfterEdit function
             //we take array ref and assign the entered data to it, and therefore the data of the second appears in the first cell
-            if (prevFormula && formula.t !== ECellFormulaType.cellformulatypeArray &&
+            if (prevFormula && prevFormula.parsed.isParsed && formula.t !== ECellFormulaType.cellformulatypeArray &&
                 prevFormula.t !== ECellFormulaType.cellformulatypeArray &&
                 prevFormula.nRow + offsetRow === cell.nRow &&
                 AscCommonExcel.compareFormula(prevFormula.formula, prevFormula.refPos, formula.v, offsetRow)) {
@@ -15043,8 +15043,8 @@
                 parsed.cm = formula.cm;
                 parsed.vm = formula.vm;
                 parseResult.needCorrect = true;
-                parsed.parse(undefined, undefined, parseResult);
-                if (parseResult.needAssemble) {
+                var isParsed = parsed.parse(undefined, undefined, parseResult);
+                if (isParsed && parseResult.needAssemble) {
                     parsed.Formula = parsed.assemble(true);
                 }
                 if (parseResult.error === Asc.c_oAscError.ID.FrmlMaxReference) {

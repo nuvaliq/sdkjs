@@ -1037,13 +1037,13 @@ function (window, undefined) {
 					if (elemType === cElementType.cell || is3D || isArea || isDefName || isTable) {
 						let cellRange = new asc_Range(col, row, col, row), elemRange, elemCellIndex;
 						if (isDefName) {
-							let elemDefName = elem.getDefName();
-							let elemValue = elem.getValue();
-							if (!elemDefName) {
-								continue
+							const defNameOperand = elem.getDefName()?.parsedRef?.outStack[0];
+							const elemValue = elem.getValue();
+							elemRange = elemValue?.range?.bbox || elemValue?.bbox;
+							if (!defNameOperand || !elemRange) {
+								continue;
 							}
-							let defNameParentWsIndex = elemDefName.parsedRef.outStack[0].wsFrom ? elemDefName.parsedRef.outStack[0].wsFrom.index : (elemDefName.parsedRef.outStack[0].ws ? elemDefName.parsedRef.outStack[0].ws.index : null);
-							elemRange = elemValue.range.bbox ? elemValue.range.bbox : elemValue.bbox;
+							const defNameParentWsIndex = (defNameOperand.wsFrom || defNameOperand.ws)?.index;
 
 							if (defNameParentWsIndex && defNameParentWsIndex !== currentWsIndex) {
 								// 3D
@@ -1358,14 +1358,13 @@ function (window, undefined) {
 
 					let elemRange, elemCellIndex;
 					if (isDefName) {
-						let elemDefName = elem.getDefName(),
-							elemValue = elem.getValue();
-						if (!elemDefName) {
-							continue
+						const defNameOperand = elem.getDefName()?.parsedRef?.outStack[0];
+						const elemValue = elem.getValue();
+						elemRange = elemValue?.range?.bbox || elemValue?.bbox;
+						if (!defNameOperand || !elemRange) {
+							continue;
 						}
-
-						let defNameParentWsIndex = elemDefName.parsedRef.outStack[0].wsFrom ? elemDefName.parsedRef.outStack[0].wsFrom.index : (elemDefName.parsedRef.outStack[0].ws ? elemDefName.parsedRef.outStack[0].ws.index : null);
-						elemRange = elemValue.range.bbox ? elemValue.range.bbox : elemValue.bbox;
+						const defNameParentWsIndex = (defNameOperand.wsFrom || defNameOperand.ws)?.index;
 
 						if (defNameParentWsIndex && defNameParentWsIndex !== currentWsIndex) {
 							is3D = true;

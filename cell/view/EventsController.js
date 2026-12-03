@@ -90,6 +90,7 @@
 
 			// Autofill mode
 			this.isFillHandleMode = false;
+			this.fillHandleOwner = null;
 			this.isMoveRangeMode = false;
 			this.isMoveResizeRange = false;
 			// Pinned Areas Setup Mode
@@ -105,6 +106,7 @@
 			this.isDblClickInMouseDown = false;
 			// Should I handle the browser event dblClick
 			this.isDoBrowserDblClick = false;
+			this.mouseDblClickAction = null;
 			// Last coordinates, on MouseDown (for IE)
 			this.mouseDownLastCord = null;
 			//-----------------------
@@ -346,6 +348,32 @@
 			return true;
 		};
 
+		asc_CEventsController.prototype._cancelMouseDblClick = function () {
+			var action = this.mouseDblClickAction;
+			this.mouseDblClickAction = null;
+			if (action) {
+				window.clearTimeout(action.timerId);
+			}
+		};
+
+		asc_CEventsController.prototype._isMouseDblClickValid = function (action, checkAdmission) {
+			if (!action || this.mouseDblClickAction !== action) {
+				return false;
+			}
+			var ws = action.worksheet, view = this.view, model = view.model;
+			var invalidOwner = view.Api.wb !== view || model.getWorksheetById(ws.model.getId()) !== ws.model ||
+				model.getWorksheet(model.getActive()) !== ws.model || view.wsViews[ws.model.getIndex()] !== ws;
+			var denied = checkAdmission !== false && (this.getFormulaEditMode() ||
+				this.getSelectionDialogMode() || this.getCellEditMode() ||
+				view.Api.isEditVisibleAreaOleEditor || view.collaborativeEditing.getGlobalLock() ||
+				this.handlers.trigger('isGlobalLockEditCell') || this.handlers.trigger('isFormatPainter'));
+			if (invalidOwner || denied) {
+				this._cancelMouseDblClick();
+				return false;
+			}
+			return true;
+		};
+
 		// We will do dblClick as in Excel
 		asc_CEventsController.prototype.doMouseDblClick = function (event) {
 			var t = this;
@@ -382,15 +410,39 @@
 			if (graphicsInfo)
 				return;
 
-			setTimeout(function () {
+			t._cancelMouseDblClick();
+			var action = {worksheet: t.view.getWorksheet(), dispatched: false};
+			t.mouseDblClickAction = action;
+			action.timerId = setTimeout(function () {
+				if (action.dispatched || !t._isMouseDblClickValid(action)) {
+					return;
+				}
+				action.dispatched = true;
+				window.clearTimeout(action.timerId);
 				var coord = t._getCoordinates(event);
-				t.handlers.trigger("mouseDblClick", coord.x, coord.y, event, function () {
-					// We resized the column/row, not edited the cell. Update the cursor state
-					t.handlers.trigger("updateWorksheet", coord.x, coord.y, ctrlKey,
-						function (info) {
-							t.targetInfo = info;
+				try {
+					t.handlers.trigger("mouseDblClick", coord.x, coord.y, event, function () {
+						if (!t._isMouseDblClickValid(action, false)) {
+							return;
+						}
+						action.waitingCursor = true;
+						t.handlers.trigger("updateWorksheet", coord.x, coord.y, ctrlKey, function (info) {
+							if (t._isMouseDblClickValid(action, false)) {
+								t.targetInfo = info;
+								t._cancelMouseDblClick();
+							}
 						});
-				});
+					});
+				} catch (error) {
+					if (t.mouseDblClickAction === action) {
+						t._cancelMouseDblClick();
+					}
+					throw error;
+				} finally {
+					if (t.mouseDblClickAction === action && !action.waitingEdit && !action.waitingCursor) {
+						t._cancelMouseDblClick();
+					}
+				}
 			}, 100);
 
 			return true;
@@ -714,39 +766,120 @@
 			this.isResizeModeMove = false;
 		};
 
+		asc_CEventsController.prototype._startFillHandle = function (event, tableIndex) {
+			this.fillHandleOwner = {
+				worksheet: this.view.getWorksheet(),
+				pointerId: event.pointerType === "mouse" ? event.pointerId : undefined
+			};
+			this.isFillHandleMode = true;
+			this._changeFillHandle(event, null, tableIndex);
+		};
+
+		asc_CEventsController.prototype._getFillHandleWorksheet = function (index) {
+			var owner = this.fillHandleOwner;
+			if (!owner) {
+				return null;
+			}
+			var ws = owner.worksheet;
+			var model = this.view.model;
+			if (model.getWorksheetById(ws.model.getId()) !== ws.model ||
+				model.getWorksheet(index === undefined ? model.getActive() : index) !== ws.model ||
+				this.view.wsViews[ws.model.getIndex()] !== ws) {
+				this._cancelFillHandle();
+				return null;
+			}
+			return ws;
+		};
+
+		asc_CEventsController.prototype._finishFillHandle = function () {
+			this.fillHandleOwner = null;
+			this.isFillHandleMode = false;
+			window.clearTimeout(this.fillHandleModeTimerId);
+			this.fillHandleModeTimerId = undefined;
+		};
+
+		asc_CEventsController.prototype._cancelFillHandle = function () {
+			var owner = this.fillHandleOwner;
+			if (!owner) {
+				return;
+			}
+			this._finishFillHandle();
+			this.isMousePressed = false;
+			AscCommon.global_mouseEvent.UnLockMouse();
+			if (owner.pointerId !== undefined && this.element && this.element.releasePointerCapture) {
+				try {
+					this.element.releasePointerCapture(owner.pointerId);
+				} catch (e) {
+					// The browser may have already released the pointer capture.
+				}
+			}
+			var ws = owner.worksheet;
+			var isVisible = this.view.model.getWorksheetById(ws.model.getId()) === ws.model &&
+				this.view.model.getWorksheet(this.view.model.getActive()) === ws.model &&
+				this.view.wsViews[ws.model.getIndex()] === ws;
+			if (isVisible) {
+				ws.cleanSelection();
+			}
+			ws.cleanFillHandleProps(true);
+			ws.fillHandleArea = -1;
+			if (isVisible) {
+				ws._drawSelection();
+			}
+		};
+
 		/**
 		 * @param event {MouseEvent}
 		 * @param callback {Function}
 		 */
 		asc_CEventsController.prototype._changeFillHandle = function (event, callback, tableIndex) {
 			var t = this;
+			var owner = t.fillHandleOwner;
+			if (!t._getFillHandleWorksheet()) {
+				return;
+			}
 			// Update in autofill mode
 			var coord = this._getCoordinates(event);
 			this.handlers.trigger("changeFillHandle", coord.x, coord.y,
 				function (d) {
-					if (!d) return;
-					t.scroll(d);
-					asc_applyFunction(callback);
+					if (!d || t.fillHandleOwner !== owner || !t._getFillHandleWorksheet()) return;
+					if (d.col) {
+						t.scrollHorizontal(d.col);
+					}
+					if (t.fillHandleOwner !== owner || !t._getFillHandleWorksheet()) return;
+					if (d.row) {
+						t.scrollVertical(d.row);
+					}
+					if (t.fillHandleOwner === owner && t._getFillHandleWorksheet()) {
+						asc_applyFunction(callback);
+					}
 				}, tableIndex);
 		};
 
 		/** @param event {MouseEvent} */
 		asc_CEventsController.prototype._changeFillHandle2 = function (event) {
 			var t = this;
+			var owner = t.fillHandleOwner;
+			if (!t._getFillHandleWorksheet()) {
+				return;
+			}
 
 			var fn = function () {
-				t._changeFillHandle2(event);
+				if (t.fillHandleOwner === owner) {
+					t._changeFillHandle2(event);
+				}
 			};
 
 			var callback = function () {
-				if (t.isFillHandleMode && !t.hasCursor) {
+				if (t.fillHandleOwner === owner && t._getFillHandleWorksheet() &&
+					t.isFillHandleMode && !t.hasCursor) {
 					t.fillHandleModeTimerId = window.setTimeout(fn, t.settings.scrollTimeout);
 				}
 			};
 
 			window.clearTimeout(t.fillHandleModeTimerId);
 			t.fillHandleModeTimerId = window.setTimeout(function () {
-				if (t.isFillHandleMode && !t.hasCursor) {
+				if (t.fillHandleOwner === owner && t._getFillHandleWorksheet() &&
+					t.isFillHandleMode && !t.hasCursor) {
 					t._changeFillHandle(event, callback);
 				}
 			}, 0);
@@ -1567,10 +1700,11 @@
 			}
 
 			// Autofill mode
-			if (this.isFillHandleMode) {
+			if (this.isFillHandleMode && this._getFillHandleWorksheet()) {
 				// Finished autofilling
 				this.isFillHandleMode = false;
 				if (2 === button && this.handlers.trigger('isRightClickFill')) {
+					this._finishFillHandle();
 					this.handlers.trigger('onContextMenu', event, Asc.c_oAscContextMenuTypes.changeSeries);
 				} else {
 					this._changeFillHandleDone(event);
@@ -1648,6 +1782,7 @@
 			}
 			if (touchManager)
 				touchManager.checkMouseFocus(event);
+			this._cancelFillHandle();
 
 			var t = this;
 			asc["editor"].checkInterfaceElementBlur();
@@ -1771,8 +1906,7 @@
 						return;
 					} else if (t.targetInfo.target === c_oTargetType.FillHandle && this.canEdit()) {
 						// In autofill mode
-						this.isFillHandleMode = true;
-						t._changeFillHandle(event, null, t.targetInfo.tableIndex);
+						t._startFillHandle(event, t.targetInfo.tableIndex);
 						return;
 					} else if (t.targetInfo.target === c_oTargetType.MoveRange && this.canEdit()) {
 						// In range moving mode
@@ -1864,8 +1998,7 @@
 			} else {
 				if (this.targetInfo && this.targetInfo.target === c_oTargetType.FillHandle && this.canEdit()) {
 					// In autofill mode
-					this.isFillHandleMode = true;
-					this._changeFillHandle(event, null, t.targetInfo.tableIndex);
+					this._startFillHandle(event, t.targetInfo.tableIndex);
 				} else {
 					if (this.targetInfo && this.targetInfo.target === c_oTargetType.ColumnRowHeaderMove) {
 						this.isMoveRangeMode = true;
@@ -2089,8 +2222,11 @@
 				}, 0);
 			}
 			if (this.isFillHandleMode) {
+				var owner = t.fillHandleOwner;
 				t.fillHandleModeTimerId = window.setTimeout(function () {
-					t._changeFillHandle2(event)
+					if (t.fillHandleOwner === owner) {
+						t._changeFillHandle2(event);
+					}
 				}, 0);
 			}
 			if (t.view.Api.isEyedropperStarted()) {

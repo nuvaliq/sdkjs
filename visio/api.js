@@ -904,6 +904,12 @@
 		if (!_callbacks.hasOwnProperty(name))
 			_callbacks[name] = [];
 		_callbacks[name].push(callback);
+		if (name === 'asc_onError' && this._fontLoadError)
+			this._flushFontLoadError();
+	};
+	VisioEditorApi.prototype._hasFontErrorCallback = function()
+	{
+		return !!(_callbacks['asc_onError'] && _callbacks['asc_onError'].length);
 	};
 	VisioEditorApi.prototype.asc_unregisterCallback = function(name, callback)
 	{

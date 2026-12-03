@@ -24,7 +24,10 @@ function fixture() {
 	let refreshCallback;
 	let fileCallback;
 	const Asc = {
-		c_oAscError: {ID: {LoadingScriptError: -24, ConvertationOpenError: -82}, Level: {Critical: critical, NoCritical: 0}},
+		c_oAscError: {
+			ID: {LoadingScriptError: -24, LoadingFontError: -26, ConvertationOpenError: -82},
+			Level: {Critical: critical, NoCritical: 0}
+		},
 		c_oAscRestrictionType: {None: 0},
 		c_oAscFileType: {UNKNOWN: 0},
 		c_oAscMathInputType: {Unicode: 0},
@@ -343,18 +346,26 @@ for (const outcome of ['success', 'incomplete', 'network']) {
 	});
 }
 
-test('font and chart failures retain their levels when the full SDK succeeds', () => {
+test('font failure is deferred and chart failure stays noncritical after full SDK load', () => {
 	const {api, scripts, timers, fontCallbacks, events} = fixture();
+	const diagnostic = {resource: 'fonts.js', stage: 'script', reason: 'script-load'};
+	api._hasFontErrorCallback = () => true;
 	api._init();
 	scripts[0].ascSdkExecutionComplete = true;
 	scripts[0].onload();
-	fontCallbacks.error();
+	fontCallbacks.error(diagnostic);
+	assert.deepEqual(events, []);
+	timers.shift()();
+	assert.equal(events.length, 1);
+	assert.deepEqual(events[0].slice(0, 3), ['asc_onError', -26, critical]);
+	assert.deepEqual({...events[0][3]}, diagnostic);
+
 	scripts[1].onerror();
 	timers.shift()();
 	scripts[2].onerror();
 	timers.shift()();
 	scripts[3].onerror();
-	assert.deepEqual(events, [['asc_onError', -24, critical], ['asc_onError', -24, 0]]);
+	assert.deepEqual(events.slice(1), [['asc_onError', -24, 0]]);
 });
 
 test('generic script loads preserve the element receiver and event with an optional callback', () => {

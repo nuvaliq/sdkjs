@@ -1771,6 +1771,21 @@ var editor;
 
   spreadsheet_api.prototype.asc_registerCallback = function(name, callback, replaceOldCallback) {
     this.handlers.add(name, callback, replaceOldCallback);
+    if (name === 'asc_onError' && this._fontLoadError)
+      this._flushFontLoadError();
+  };
+
+  spreadsheet_api.prototype._hasFontErrorCallback = function() {
+    var callbacks = this.handlers.handlers['asc_onError'];
+    if (typeof callbacks === 'function')
+      return true;
+    if (Array.isArray(callbacks)) {
+      for (var i = 0; i < callbacks.length; i++) {
+        if (typeof callbacks[i] === 'function')
+          return true;
+      }
+    }
+    return false;
   };
 
   spreadsheet_api.prototype.asc_unregisterCallback = function(name, callback) {
@@ -4468,13 +4483,14 @@ var editor;
 	//***searchEngine
 	var SearchEngine = this.wb.Search(options);
 	var Id = this.wb.GetSearchElementId(!options || options.scanForward);
+	var selected = false;
 
 	if (null != Id) {
-		this.wb.SelectSearchElement(Id);
+		selected = this.wb.SelectSearchElement(Id);
 	}
 
 	if (window["NATIVE_EDITOR_ENJINE"]) {
-        if (SearchEngine.Count > 0) {
+        if (selected) {
             var ws = this.wb.getWorksheet();
             var activeCell = this.wbModel.getActiveWs().selectionRange.activeCell;
             result = [ws.getCellLeftRelative(activeCell.col, 0), ws.getCellTopRelative(activeCell.row, 0)];

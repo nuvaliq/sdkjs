@@ -5680,6 +5680,229 @@ var wb, ws, wsData, pivotStyle, tableName, defNameName, defNameLocalName, report
 		});
 	}
 
+	function testGetPivotDataFilteredItems() {
+		function formula(pairs, valueField = "Value") {
+			return "=GETPIVOTDATA(" + [JSON.stringify(valueField), "$L$3", ...pairs.map(value => JSON.stringify(value))].join(",") + ")";
+		}
+
+		function checkFormulas(assert, queries) {
+			try {
+				queries.forEach(([expression], index) => ws.getRange4(0, 20 + index).setValue(expression));
+				queries.forEach(([expression, expected], index) => {
+					assert.strictEqual(ws.getCell3(0, 20 + index).getValue(), expected, expression);
+				});
+			} finally {
+				ws.getRange3(0, 20, 0, 20 + queries.length - 1).cleanAll();
+			}
+		}
+
+		function lookup(pivot, pairs, valueField = "Value") {
+			return pivot.getCellByGetPivotDataParams({dataFieldName: valueField, optParams: pairs});
+		}
+
+		const a = ["Category", "A"];
+		const b = ["Category", "B"];
+		QUnit.test("GETPIVOTDATA returns a reference error for a filtered item with totals", function(assert) {
+			for (const byRows of [true, false]) {
+				const rows = byRows ? [0] : [];
+				const cols = byRows ? [] : [0];
+				const pivot = createFilterPivot(rows, cols, emptyPivotSource, {totals: true});
+				try {
+					const expressions = [formula(a), formula(b), formula([])];
+					const values = () => expressions.map((_, index) => ws.getCell3(0, 20 + index).getValue());
+					const apiPivot = new AscBuilder.Cell.ApiPivotTable(pivot, api);
+					expressions.forEach((expression, index) => ws.getRange4(0, 20 + index).setValue(expression));
+					assert.deepEqual(values(), ["1", "2", "3"], "Unfiltered");
+					filterPivotByLabel(pivot, 0, "B");
+					assert.deepEqual(values(), ["#REF!", "2", "2"], "Filtered by label");
+
+					const legacy = ['=GETPIVOTDATA($L$3,"A")', '=GETPIVOTDATA($L$3,"B")', '=GETPIVOTDATA($L$3,"Grand Total")'];
+					legacy.forEach((expression, index) => ws.getRange4(0, 23 + index).setValue(expression));
+					assert.deepEqual([23, 24, 25].map(col => ws.getCell3(0, col).getValue()), ["#REF!", "2", "2"], "Legacy form");
+					assert.strictEqual(apiPivot.GetPivotData("Value", a), null);
+					assert.strictEqual(apiPivot.GetPivotData("Value", b).GetValue(), 2);
+					assert.strictEqual(apiPivot.GetPivotData("Value", []).GetValue(), 2);
+					assert.throws(() => apiPivot.GetData(["Value", "Category[A]"]), /There is no data with that params\./);
+					assert.strictEqual(apiPivot.GetData(["Value", "Category[B]"]), "2");
+
+					clearPivotLabelFilter(pivot, 0);
+					assert.deepEqual(values(), ["1", "2", "3"], "Label filter cleared");
+					const item = apiPivot.GetPivotFields("Category").GetPivotItems()[0];
+					item.SetVisible(false);
+					assert.deepEqual(values(), ["#REF!", "2", "2"], "First item hidden");
+					item.SetVisible(true);
+					assert.deepEqual(values(), ["1", "2", "3"], "First item shown again");
+
+					filterPivotByLabel(pivot, 0);
+					assert.deepEqual([values()[0], values()[2]], ["#REF!", "0"], "No matching items, totals enabled");
+				} finally {
+					ws.getRange3(0, 20, 0, 25).cleanAll();
+					removeFilterPivot(pivot.Get_Id());
+				}
+
+				const pivotWithoutTotals = createFilterPivot(rows, cols, emptyPivotSource);
+				try {
+					filterPivotByLabel(pivotWithoutTotals, 0);
+					checkFormulas(assert, [[formula(a), "#REF!"], [formula([]), "#REF!"]]);
+				} finally {
+					removeFilterPivot(pivotWithoutTotals.Get_Id());
+				}
+			}
+		});
+
+		QUnit.test("GETPIVOTDATA resolves visible items and totals across axes and values", function(assert) {
+			for (const byRows of [true, false]) {
+				const pivot = createFilterPivot(byRows ? [1] : [0], byRows ? [0] : [1], twoAxisPivotSource, {totals: true});
+				const east = ["Region", "East"];
+				try {
+					filterPivotByLabel(pivot, 1, "B");
+					checkFormulas(assert, [
+						[formula([...east, ...a]), "#REF!"], [formula([...east, ...b]), "2"],
+						[formula(east), "2"], [formula(b), "6"], [formula([]), "6"]
+					]);
+				} finally {
+					removeFilterPivot(pivot.Get_Id());
+				}
+
+				const zeroSource = [["Category", "Value"], ["A", "1"], ["B", "0"]];
+				const zeroPivot = createFilterPivot(byRows ? [0] : [], byRows ? [] : [0], zeroSource, {totals: true});
+				try {
+					filterPivotByLabel(zeroPivot, 0, "B");
+					checkFormulas(assert, [[formula(a), "#REF!"], [formula(b), "0"], [formula([]), "0"]]);
+					const visibleCell = pivotDataCell(zeroPivot);
+					assert.deepEqual(lookup(zeroPivot, b), visibleCell, "Visible zero uses the first data cell");
+					assert.deepEqual(lookup(zeroPivot, []), {
+						row: visibleCell.row + (byRows ? 1 : 0), col: visibleCell.col + (byRows ? 0 : 1)
+					}, "Total uses the following cell");
+				} finally {
+					removeFilterPivot(zeroPivot.Get_Id());
+				}
+			}
+
+			const val1 = "Sum of Val1";
+			const val2 = "Sum of Val2";
+			for (const categoryInColumns of [false, true]) {
+				const pivot = createFilterPivot(categoryInColumns ? [] : [0], categoryInColumns ? [0] : [],
+					multiValuePivotSource, {totals: true, tabular: true, dataFields: [1, 2]});
+				try {
+					checkFormulas(assert, [[formula([], val2), "30"]]);
+					filterPivotByLabel(pivot, 0, "B");
+					checkFormulas(assert, [
+						[formula(a, val2), "#REF!"], [formula(b, val2), "20"],
+						[formula([], val2), "20"], [formula([], val1), "2"]
+					]);
+					assert.notDeepEqual(lookup(pivot, [], val1), lookup(pivot, [], val2), "Each value field has its own total");
+				} finally {
+					removeFilterPivot(pivot.Get_Id());
+				}
+			}
+		});
+
+		QUnit.test("GETPIVOTDATA does not borrow a subtotal from another group", function(assert) {
+			const source = [["Group", "Child", "Value"], ["A", "x", "1"], ["A", "y", "2"], ["B", "x", "3"], ["B", "y", "4"]];
+			const groupA = ["Group", "A"];
+			const groupB = ["Group", "B"];
+			const aY = [...groupA, "Child", "y"];
+			const bY = [...groupB, "Child", "y"];
+			for (const {byRows, tabular, childOffset} of [
+				{byRows: true, tabular: true, childOffset: 5},
+				{byRows: true, tabular: false, childOffset: 7},
+				{byRows: false, tabular: true, childOffset: 4}
+			]) {
+				const pivot = createFilterPivot(byRows ? [0, 1] : [], byRows ? [] : [0, 1], source, {totals: true, tabular});
+				const items = () => byRows ? pivot.getRowItems() : pivot.getColItems();
+				try {
+					const group = new Asc.CT_PivotField();
+					group.asc_setDefaultSubtotal(true);
+					group.asc_setSubtotalTop(false);
+					if (byRows) {
+						group.asc_setInsertBlankRow(true);
+					}
+					const child = new Asc.CT_PivotField();
+					child.asc_setDefaultSubtotal(true);
+					pivot.asc_getPivotFields()[0].asc_set(api, pivot, 0, group);
+					pivot.asc_getPivotFields()[1].asc_set(api, pivot, 1, child);
+
+					checkFormulas(assert, [[formula(groupA), "3"], [formula(aY), "2"], [formula(bY), "4"], [formula([]), "10"]]);
+					const {row, col} = pivotDataCell(pivot);
+					assert.deepEqual(lookup(pivot, bY), {
+						row: row + (byRows ? childOffset : 0), col: col + (byRows ? 0 : childOffset)
+					}, "Child lookup preserves its axis offset");
+					assert.ok(items()[childOffset].getR() > 0, "Child inherits the parent label");
+					if (byRows) {
+						assert.ok(items().slice(0, childOffset).some(item => item.t === Asc.c_oAscItemType.Blank), "Child follows a separator");
+					}
+
+					filterPivotByLabel(pivot, 0, "B");
+					assert.ok(items().some(item => item.t === Asc.c_oAscItemType.Default), "Visible group still has a default subtotal");
+					checkFormulas(assert, [[formula(groupA), "#REF!"], [formula(groupB), "7"], [formula(bY), "4"], [formula([]), "7"]]);
+
+					if (tabular) {
+						clearPivotLabelFilter(pivot, 0);
+						filterPivotByLabel(pivot, 1, "y");
+						checkFormulas(assert, [[formula(aY), "2"], [formula(bY), "4"], [formula([...groupA, "Child", "x"]), "#REF!"]]);
+					}
+				} finally {
+					removeFilterPivot(pivot.Get_Id());
+					ws.getRange3(2, 11, 25, 21).cleanAll();
+				}
+			}
+		});
+
+		QUnit.test("GETPIVOTDATA distinguishes separators from imported subtotals and real blanks", function(assert) {
+			const source = [["Category", "Value"], ["", "8"], ["B", "2"]];
+			const blank = ["Category", ""];
+			const pivot = createFilterPivot([0], [], source, {totals: true});
+			try {
+				checkFormulas(assert, [[formula(blank), "8"]]);
+				filterPivotByLabel(pivot, 0, "B");
+				checkFormulas(assert, [[formula(blank), "#REF!"]]);
+			} finally {
+				removeFilterPivot(pivot.Get_Id());
+			}
+
+			const original = createFilterPivot([0], [], emptyPivotSource, {totals: true});
+			try {
+				const base = pivotDataCell(original);
+				for (const type of ["blank", "sum", "default"]) {
+					const imported = original.clone();
+					const xml = getXml(imported, false).replace(/<rowItems[^>]*>[\s\S]*?<\/rowItems>/,
+						'<rowItems count="3"><i t="' + type + '"><x/></i><i><x v="1"/></i><i t="grand"><x/></i></rowItems>');
+					new AscCommon.openXml.SaxParserBase().parse(xml, imported);
+					assert.deepEqual(lookup(imported, a), type === "blank" ? null : base, "First item of type " + type);
+					if (type === "blank") {
+						assert.deepEqual(lookup(imported, b), {row: base.row + 1, col: base.col}, "Separator preserves the next item's offset");
+					}
+				}
+			} finally {
+				removeFilterPivot(original.Get_Id());
+			}
+
+			const nestedSource = [["Group", "Child", "Leaf", "Value"], ["A", "x", "q", "1"], ["A", "y", "q", "2"]];
+			const nested = createFilterPivot([0, 1, 2], [], nestedSource, {totals: true, tabular: true});
+			try {
+				const child = new Asc.CT_PivotField();
+				child.asc_setInsertBlankRow(true);
+				nested.asc_getPivotFields()[1].asc_set(api, nested, 1, child);
+				const leaf = new Asc.CT_PivotField();
+				leaf.asc_setDefaultSubtotal(true);
+				nested.asc_getPivotFields()[2].asc_set(api, nested, 2, leaf);
+
+				const compressed = '<i t="blank" r="1"><x/></i>';
+				const xml = getXml(nested, false);
+				assert.ok(xml.includes(compressed), "The original separator inherits the outer group");
+				const imported = nested.clone();
+				new AscCommon.openXml.SaxParserBase().parse(xml.replace(compressed, '<i t="blank"><x/><x/></i>'), imported);
+				const first = pivotDataCell(nested);
+				assert.deepEqual(lookup(imported, ["Group", "A", "Child", "y", "Leaf", "q"]),
+					{row: first.row + 2, col: first.col}, "A separator with full labels preserves the following inherited child");
+			} finally {
+				removeFilterPivot(nested.Get_Id());
+				ws.getRange3(2, 11, 25, 21).cleanAll();
+			}
+		});
+	}
+
 	function testPendingPivotDetails(assert) {
 		const history = AscCommon.History;
 		const check = api._addWorksheetsCheck;
@@ -6910,5 +7133,6 @@ var wb, ws, wsData, pivotStyle, tableName, defNameName, defNameLocalName, report
 		testPivotShowDetails();
 
 		testEmptyPivotFilter();
+		testGetPivotDataFilteredItems();
 	}
 });

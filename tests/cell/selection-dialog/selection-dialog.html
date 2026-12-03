@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html>
+<head>
+	<meta charset="UTF-8">
+	<title>Range selection dialog tests</title>
+	<script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.6.0/jquery.min.js"></script>
+	<script src="https://cdnjs.cloudflare.com/ajax/libs/qunit/2.16.0/qunit.min.js"></script>
+	<script src="https://cdnjs.cloudflare.com/ajax/libs/xregexp/3.2.0/xregexp-all.min.js"></script>
+	<script src="../../../develop/sdkjs/cell/scripts.js"></script>
+	<script>
+		window.WebAssembly = undefined;
+		window.sdk_scripts.forEach(function (file) {
+			document.write('<script src="' + file + '"><\/script>');
+		});
+	</script>
+	<script>
+		var selectionDialogMethods = {
+			setSelection: AscCommonExcel.WorksheetView.prototype.setSelection,
+			showWorksheet: AscCommonExcel.WorkbookView.prototype.showWorksheet
+		};
+		var g_oTextMeasurer = AscCommon.g_oTextMeasurer;
+	</script>
+	<script src="../shortcuts/constants.js"></script>
+	<script src="../../../cell/document/empty.js"></script>
+	<script src="../shortcuts/measurer.js"></script>
+	<script src="../shortcuts/events.js"></script>
+	<script src="../shortcuts/workbook.js"></script>
+	<script src="selection-dialog.js"></script>
+</head>
+<body>
+	<div id="qunit"></div>
+	<div id="qunit-fixture"></div>
+	<div id="editor_sdk" tabindex="-1"></div>
+</body>
+</html>
