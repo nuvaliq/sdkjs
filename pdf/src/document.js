@@ -9589,8 +9589,17 @@ var CPresentation = CPresentation || function(){};
     function ReadAnnotReplyJSON(oParentAnnot, replyJson) {
         let oReply = new AscPDF.CAnnotationText(replyJson["UniqueName"], [], oParentAnnot.GetDocument());
 
-        oReply.SetCreationDate(AscPDF.ParsePDFDate(replyJson["CreationDate"]).getTime());
-        oReply.SetModDate(AscPDF.ParsePDFDate(replyJson["LastModified"]).getTime());
+        let creationDate = typeof replyJson["CreationDate"] === "string" && replyJson["CreationDate"] !== ""
+            ? AscPDF.ParsePDFDate(replyJson["CreationDate"]) : null;
+        let modDate = typeof replyJson["LastModified"] === "string" && replyJson["LastModified"] !== ""
+            ? AscPDF.ParsePDFDate(replyJson["LastModified"]) : null;
+
+        if (creationDate && Number.isFinite(creationDate.getTime())) {
+            oReply.SetCreationDate(creationDate.getTime());
+        }
+        if (modDate && Number.isFinite(modDate.getTime())) {
+            oReply.SetModDate(modDate.getTime());
+        }
         oReply.SetAuthor(replyJson["User"]);
         oReply.SetDisplay(window["AscPDF"].Api.Types.display["visible"]);
         oReply.SetPopupIdx(replyJson["Popup"]);

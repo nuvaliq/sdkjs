@@ -800,6 +800,7 @@ function createOpenCommandHarness(extraGlobals = {}) {
     const baseCommon = {
         ...AscCommon,
         c_oCloseCode,
+        c_oAscServerError: {ConvertDownload: -81},
         c_oSerFormat: {Signature: 'DOCY'},
         ConnectionState: {WaitAuth: 1, ClosedCoAuth: 3, ClosedAll: 4},
         EncryptionWorker: {isNeedCrypt: () => false},
@@ -832,6 +833,7 @@ function createOpenCommandHarness(extraGlobals = {}) {
         }
     };
     const globals = {
+        window: {},
         Asc,
         AscCommon: baseCommon,
         c_oAscAsyncActionType,
@@ -840,7 +842,7 @@ function createOpenCommandHarness(extraGlobals = {}) {
         c_oAscError,
         c_oCloseCode,
         performance: {now: () => 0},
-        setTimeout: fn => { fn(); return 1; },
+        setTimeout: (fn, delay) => { if (!delay) fn(); return 1; },
         clearTimeout: noop,
         ...extraGlobals
     };
@@ -848,10 +850,11 @@ function createOpenCommandHarness(extraGlobals = {}) {
     const api = {
         documentIsWopi: false,
         documentId: 'doc-1',
+        apiCreatedAt: 0,
         documentFormat: 'docx',
         documentUrlChanges: null,
         documentTokenChanges: null,
-        DocInfo: {get_Id: () => 'doc-1', extendWithWopiParams: res => ({get_Id: () => res.id, get_Title: () => res.title})},
+        DocInfo: {get_OfflineApp: () => false, get_DirectUrl: () => null, get_Id: () => 'doc-1', extendWithWopiParams: res => ({get_Id: () => res.id, get_Title: () => res.title})},
         isDocumentLoadComplete: false,
         documentLoadGeneration: 0,
         isOnLoadLicense: false,
@@ -881,9 +884,12 @@ function createOpenCommandHarness(extraGlobals = {}) {
         asc_setDocInfo(info) {
             this.DocInfo = info;
             this.documentId = info.get_Id();
+            this.documentUrl = info.get_Url?.();
         },
         asc_CloseFile() { this.isDocumentLoadComplete = false; },
-        asc_LoadDocument() { events.push(['asc_LoadDocument']); },
+        asc_getLocaleLCID: () => 0,
+        _getOpenFormatByEditorId: () => 0,
+        isPdfEditor: () => false,
         asc_coAuthoringDisconnect() { events.push(['asc_coAuthoringDisconnect']); },
         isDocumentModified: () => false,
         asc_checkNeedCallback: () => true,
@@ -901,7 +907,7 @@ function createOpenCommandHarness(extraGlobals = {}) {
         'incrementCounterLongAction', 'decrementCounterLongAction',
         'incrementCounterActionRestriction', 'decrementCounterActionRestriction',
         'clearWaitNotIdle', 'endDisconnectAction', 'endOpenAction', '_onOpenCommand',
-        'canRefreshFile', 'onRefreshFile', 'asc_refreshFile',
+        '_getOpenCmd', 'asc_LoadDocument', '_isExpiredWorkingCopyUrl', '_failWorkingCopyRecovery', '_requestFreshWorkingCopy', 'canRefreshFile', 'onRefreshFile', 'asc_refreshFile',
         'reopenFileWithReconnection', 'asyncServerIdEndLoaded'
     ]) {
         api[name] = loadBase(name);
@@ -924,6 +930,229 @@ function createOpenCommandHarness(extraGlobals = {}) {
     api._coAuthoringInit();
     return {api, openRequests, loadedResults, events, coApis, c_oCloseCode, c_oAscError};
 }
+
+function workingCopyUrl(expires, filename = 'book.xlsx') {
+    return 'https://files.example/files/docs/test/working/1/' + filename + '?vo_exp=' + expires + '&vo_sig=test-signature';
+}
+
+test('a delayed or repeated open renews an expired source before sending the open command', () => {
+    for (const repeat of [false, true]) {
+        const {api, coApis, events} = createOpenCommandHarness({URL});
+        api.documentUrl = workingCopyUrl(1);
+        api.isOnLoadLicense = true;
+        coApis[0].get_isAuth = () => false;
+        coApis[0].auth = () => assert.fail('sent an open command with an expired source');
+        if (repeat) coApis[0].onFirstConnect();
+        else api.asc_LoadDocument(false);
+        assert.equal(events.filter(([name]) => name === 'asc_onRequestRefreshFile').length, 1);
+    }
+});
+
+test('the working copy remains valid throughout the expiration second', () => {
+    let now = 1999;
+    const {api} = createOpenCommandHarness({URL, Date: {now: () => now}});
+    const url = workingCopyUrl(1);
+    assert.equal(api._isExpiredWorkingCopyUrl(url), false);
+    now = 2000;
+    assert.equal(api._isExpiredWorkingCopyUrl(url), true);
+});
+
+test('an unanswered renewal releases the editor and ignores a late reply', () => {
+    const timers = [];
+    const {api, coApis, events, c_oAscError} = createOpenCommandHarness({
+        URL, setTimeout: (callback, delay) => { timers.push({callback, delay}); return timers.length; }
+    });
+    api.documentUrl = workingCopyUrl(1);
+    api.asc_LoadDocument(false);
+    api.asc_LoadDocument(true);
+    assert.equal(timers.length, 1);
+    assert.ok(timers[0].delay > 0);
+    timers[0].callback();
+    api.asc_refreshFile({get_Id: () => 'late-key', get_Url: () => workingCopyUrl(4102444800)});
+    api.asc_LoadDocument(true);
+    timers[0].callback();
+    assert.equal(api.CoAuthoringApi, coApis[0]);
+    assert.equal(api.isRefreshInProgress, false);
+    assert.equal(api.ServerIdWaitAction, null);
+    assert.equal(api.restrictions, 0);
+    assert.equal(api.isPluginQueuePausedForRefresh, false);
+    assert.deepEqual(events.filter(([name]) => name === 'asc_onError'),
+        [['asc_onError', c_oAscError.ID.DownloadError, c_oAscError.Level.Critical]]);
+});
+
+test('accepting a new document key cancels the previous renewal deadline', () => {
+    let timeout;
+    const cleared = [];
+    const {api, events} = createOpenCommandHarness({
+        URL, setTimeout: callback => { timeout = callback; return 41; },
+        clearTimeout: id => cleared.push(id)
+    });
+    api.documentUrl = workingCopyUrl(1);
+    api.asc_LoadDocument(false);
+    api.asc_refreshFile({get_Id: () => 'doc-2', get_Url: () => workingCopyUrl(4102444800)});
+    assert.ok(cleared.includes(41));
+    timeout();
+    assert.equal(api.documentId, 'doc-2');
+    assert.ok(!events.some(([name]) => name === 'asc_onError'));
+});
+
+test('only signed working-copy URLs with a numeric expiry qualify', () => {
+    const {api} = createOpenCommandHarness({URL, Date: {now: () => 2000}});
+    const file = 'https://files.example/files/docs/test/working/1/book.xlsx?';
+    for (const query of ['vo_exp=1', 'vo_sig=s', 'vo_sig=s&vo_exp=x', 'vo_sig=s&vo_exp=%78']) {
+        assert.equal(api._isExpiredWorkingCopyUrl(file + query, 1), false);
+    }
+    assert.equal(api._isExpiredWorkingCopyUrl(file + 'vo_sig=s&vo_exp=%31', 1), true);
+    assert.equal(api._isExpiredWorkingCopyUrl(file + 'vo_sig=s&vo_exp=1', 2), false);
+});
+
+test('a fresh frame does not request another host configuration before local expiry', () => {
+    const {api, coApis, events} = createOpenCommandHarness({URL, Date: {now: () => 100000}});
+    api.apiCreatedAt = 100;
+    api.documentUrl = workingCopyUrl(160);
+    api.DocInfo.get_Encrypted = () => false;
+    const commands = [];
+    coApis[0].auth = (_view, command) => commands.push(command.url);
+    api.asc_LoadDocument(true);
+    assert.deepEqual(commands, [api.documentUrl]);
+    assert.ok(!events.some(([name]) => name === 'asc_onRequestRefreshFile'));
+    coApis[0].onDocumentOpen({data: {type: 'open', status: 'err', data: -81}});
+    assert.ok(!events.some(([name]) => name === 'asc_onRequestRefreshFile'));
+    assert.equal(events.at(-1)[0], 'asc_onError');
+});
+
+test('closing a pending open cancels its renewal deadline', () => {
+    let timeout;
+    const cleared = [];
+    const {api, events} = createOpenCommandHarness({
+        URL, setTimeout: callback => { timeout = callback; return 41; },
+        clearTimeout: id => cleared.push(id)
+    });
+    api.documentUrl = workingCopyUrl(1);
+    api.asc_LoadDocument(false);
+    api._closeDocumentLoad(false);
+    timeout();
+    assert.ok(cleared.includes(41));
+    assert.equal(api.isRefreshInProgress, false);
+    assert.ok(!events.some(([name]) => name === 'asc_onError'));
+});
+
+test('an accepted replacement that expires before open fails once without sending it', () => {
+    let now = 2000;
+    const {api, events} = createOpenCommandHarness({URL, Date: {now: () => now}});
+    api.documentUrl = workingCopyUrl(1);
+    api.asc_LoadDocument(false);
+    api.asc_refreshFile({get_Id: () => 'doc-1', get_Url: () => workingCopyUrl(3)});
+    now = 4000;
+    api.CoAuthoringApi.auth = () => assert.fail('sent an expired replacement');
+    api.asc_LoadDocument(true);
+    api.asc_LoadDocument(true);
+    assert.equal(events.filter(([name]) => name === 'asc_onRequestRefreshFile').length, 1);
+    assert.equal(events.filter(([name]) => name === 'asc_onError').length, 1);
+});
+
+test('an authenticated reconnect does not request the source again', () => {
+    const {api, coApis, events} = createOpenCommandHarness({URL});
+    api.documentUrl = workingCopyUrl(1);
+    api.isOnLoadLicense = true;
+    api.isDocumentLoadComplete = true;
+    api.isIdle = () => false;
+    const commands = [];
+    coApis[0].auth = (_view, command) => commands.push(command);
+    coApis[0].onFirstConnect();
+    assert.deepEqual(commands, [undefined]);
+    assert.deepEqual(events, []);
+});
+
+test('a failed source download can reopen the same key with the refreshed configuration', () => {
+    const {api, events, coApis, openRequests} = createOpenCommandHarness({URL, window: {}});
+    api.documentUrl = workingCopyUrl(1, '26b3c079-12ee-4ff0-8d85-de17a2538b1f/book.xlsx');
+    const failed = {data: {type: 'open', status: 'err', data: -81}};
+    coApis[0].onDocumentOpen(failed);
+    coApis[0].onDocumentOpen(failed);
+    assert.equal(events.filter(([name]) => name === 'asc_onRequestRefreshFile').length, 1);
+    assert.ok(!events.some(([name]) => name === 'asc_onError'));
+
+    const replacement = {
+        get_Id: () => 'doc-1', get_Url: () => workingCopyUrl(4102444800),
+        get_OfflineApp: () => false, get_DirectUrl: () => null, get_Encrypted: () => false,
+    };
+    api.asc_refreshFile(replacement);
+    assert.equal(api.DocInfo, replacement);
+    assert.notEqual(api.CoAuthoringApi, coApis[0]);
+    const sent = [];
+    api.CoAuthoringApi.auth = (_view, command) => sent.push(command.url);
+    api.asc_LoadDocument(true);
+    assert.deepEqual(sent, [replacement.get_Url()]);
+    api.CoAuthoringApi.onDocumentOpen({data: {type: 'open', status: 'ok', data: {'Editor.bin': '/new-cache/Editor.bin'}}});
+    assert.equal(openRequests[0].url, '/new-cache/Editor.bin');
+});
+
+test('source download recovery preserves edits and ordinary opening errors', () => {
+    const expired = workingCopyUrl(1);
+    for (const [url, modified, callback, type, code, ready = false] of [
+        [expired, false, true, 'open', -81, true],
+        [expired, true, true, 'open', -81],
+        [expired, false, false, 'open', -81],
+        [expired, false, true, 'reopen', -81],
+        [expired, false, true, 'open', -80],
+        [workingCopyUrl(4102444800), false, true, 'open', -81],
+        ['https://files.example/book.xlsx', false, true, 'open', -81],
+    ]) {
+        const {api, events, coApis} = createOpenCommandHarness({URL});
+        api.documentUrl = url;
+        api.isDocumentLoadComplete = ready;
+        api.isDocumentModified = () => modified;
+        api.asc_checkNeedCallback = () => callback;
+        api.CoAuthoringApi.onDocumentOpen({data: {type, status: 'err', data: code}});
+        assert.deepEqual(events.map(([name]) => name), ['asc_onError']);
+        assert.deepEqual(coApis[0].disconnectCalls, []);
+        assert.equal(api.isDocumentLoadComplete, ready);
+    }
+});
+
+test('a newly created frame with an already expired configuration leaves the retry to the host', () => {
+    const {api, events} = createOpenCommandHarness({URL});
+    api.documentUrl = workingCopyUrl(1);
+    api.apiCreatedAt = 2;
+    api.CoAuthoringApi.onDocumentOpen({data: {type: 'open', status: 'err', data: -81}});
+    assert.deepEqual(events.map(([name]) => name), ['asc_onError']);
+});
+
+test('a refused renewal leaves the current document intact', () => {
+    const oldUrl = workingCopyUrl(1);
+    for (const [url, modified] of [[oldUrl, false], [workingCopyUrl(2), false], [workingCopyUrl(4102444800), true]]) {
+        const {api, events, coApis, c_oAscError} = createOpenCommandHarness({URL});
+        api.documentUrl = oldUrl;
+        api.CoAuthoringApi.onDocumentOpen({data: {type: 'open', status: 'err', data: -81}});
+        assert.ok(events.some(([name]) => name === 'asc_onRequestRefreshFile'));
+        const original = api.DocInfo;
+        api.isDocumentModified = () => modified;
+        api.asc_refreshFile({get_Id: () => 'doc-1', get_Url: () => url});
+        assert.equal(api.DocInfo, original);
+        assert.equal(api.CoAuthoringApi, coApis[0]);
+        assert.equal(api.isDocumentLoadComplete, false);
+        assert.equal(api.isRefreshInProgress, false);
+        assert.equal(api.ServerIdWaitAction, null);
+        assert.equal(coApis[0].disconnectCalls.length, 1);
+        assert.deepEqual(events.at(-1), ['asc_onError', c_oAscError.ID.DownloadError, c_oAscError.Level.Critical]);
+    }
+});
+
+test('a second failed source download terminates the pending open', () => {
+    const {api, events} = createOpenCommandHarness({URL});
+    api.documentUrl = workingCopyUrl(1);
+    const failed = {data: {type: 'open', status: 'err', data: -81}};
+    api.CoAuthoringApi.onDocumentOpen(failed);
+    api.asc_refreshFile({get_Id: () => 'doc-1', get_Url: () => workingCopyUrl(4102444800)});
+    // The replacement also expires while the tab is suspended.
+    api.documentUrl = workingCopyUrl(2);
+    api.CoAuthoringApi.onDocumentOpen(failed);
+    assert.equal(events.filter(([name]) => name === 'asc_onRequestRefreshFile').length, 1);
+    assert.equal(events.at(-1)[0], 'asc_onError');
+    assert.equal(api.isRefreshInProgress, false);
+    assert.equal(api.ServerIdWaitAction, null);
+});
 
 test('stale openFileCommand response from an aborted refreshFile cannot load the old file or fail the new one', () => {
     const {api, openRequests, loadedResults, events, c_oCloseCode, c_oAscError} = createOpenCommandHarness();
@@ -1291,7 +1520,7 @@ test('aborted document loads keep BlockInteraction Open action balanced and clea
         'incrementCounterLongAction', 'decrementCounterLongAction',
         'incrementCounterActionRestriction', 'decrementCounterActionRestriction',
         'clearWaitNotIdle', 'endDisconnectAction', 'endOpenAction',
-        'asc_LoadDocument', 'onDocumentContentReady', 'canRefreshFile', 'onRefreshFile',
+        '_isExpiredWorkingCopyUrl', '_failWorkingCopyRecovery', '_requestFreshWorkingCopy', 'asc_LoadDocument', 'onDocumentContentReady', 'canRefreshFile', 'onRefreshFile',
         'asc_refreshFile', 'reopenFileWithReconnection', 'asyncServerIdEndLoaded'
     ]) {
         api[name] = loadBase(name);

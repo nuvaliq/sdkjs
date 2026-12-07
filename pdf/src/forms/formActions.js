@@ -281,7 +281,188 @@
     CActionGoTo.prototype.Copy = function() {
         return new CActionGoTo(this.GetPageId(), this.GetKind(), this.GetZoom(true), this.GetRect().slice());
     };
+
+    function isFitRSize(value) {
+        return Number.isFinite(value) && value > 0;
+    }
+
+    function getFitRRectBounds(transform, rect, divisor) {
+        let points = [
+            transform.TransformPoint(rect.left / divisor, rect.top / divisor),
+            transform.TransformPoint(rect.right / divisor, rect.top / divisor),
+            transform.TransformPoint(rect.left / divisor, rect.bottom / divisor),
+            transform.TransformPoint(rect.right / divisor, rect.bottom / divisor)
+        ];
+        if (points.some(function(point) { return !Number.isFinite(point.x) || !Number.isFinite(point.y); }))
+            return null;
+
+        let left = Math.min.apply(null, points.map(function(point) { return point.x; }));
+        let top = Math.min.apply(null, points.map(function(point) { return point.y; }));
+        let right = Math.max.apply(null, points.map(function(point) { return point.x; }));
+        let bottom = Math.max.apply(null, points.map(function(point) { return point.y; }));
+        if (!isFitRSize(right - left) || !isFitRSize(bottom - top))
+            return null;
+
+        return {left: left, top: top, right: right, bottom: bottom};
+    }
+
+    function getFitRBounds(doc, viewer, pageIdx, rect) {
+        let normal = doc.GetPageTransform.call({Viewer: viewer}, pageIdx, true).normal.CreateDublicate();
+        let scale = Math.max(Math.abs(normal.sx), Math.abs(normal.sy), Math.abs(normal.shx), Math.abs(normal.shy));
+        if (!isFitRSize(scale))
+            return null;
+
+        // Normalize before inversion: the shared inverter intentionally ignores small determinants.
+        normal.sx /= scale;
+        normal.sy /= scale;
+        normal.shx /= scale;
+        normal.shy /= scale;
+        normal.tx /= scale;
+        normal.ty /= scale;
+        let inverse = AscCommon.global_MatrixTransformer.Invert(normal);
+        return getFitRRectBounds(inverse, rect, scale);
+    }
+
+    function getFitRPaintBounds(viewer, pageIdx, rect, dpr) {
+        let page = viewer.drawingPages[pageIdx];
+        let source = viewer.file.pages[pageIdx];
+        let width = Math.floor(page.W * dpr + 0.5);
+        let height = Math.floor(page.H * dpr + 0.5);
+        let center = viewer.documentWidth > viewer.width ? Math.floor(viewer.documentWidth / 2)
+            : Math.floor(viewer.width / 2);
+        let x = Math.floor(center * dpr);
+        let y = Math.floor(page.Y * dpr);
+        let transform = new AscCommon.CMatrix();
+        let scaleX = width / source.W / dpr;
+        let scaleY = height / source.H / dpr;
+        // Match blitPageToCtx, including its physical-pixel rounding, without rendering a page.
+        switch (viewer.getPageRotate(pageIdx)) {
+            case 90:
+                transform.SetValues(0, scaleX, -scaleY, 0, (x - Math.floor(-height / 2)) / dpr, y / dpr);
+                break;
+            case 180:
+                transform.SetValues(-scaleX, 0, 0, -scaleY, (x + Math.floor(width / 2)) / dpr,
+                    (y + 2 * Math.floor(height / 2)) / dpr);
+                break;
+            case 270:
+                transform.SetValues(0, -scaleX, scaleY, 0, (x + Math.floor(-height / 2)) / dpr,
+                    (y + width) / dpr);
+                break;
+            default:
+                transform.SetValues(scaleX, 0, 0, scaleY, (x - Math.floor(width / 2)) / dpr, y / dpr);
+                break;
+        }
+        return getFitRRectBounds(transform, rect, 1);
+    }
+
+    function getFitRTarget(action) {
+        let viewer = Asc.editor.getDocumentRenderer();
+        let doc = Asc.editor.getPDFDoc();
+        let rect = action.GetRect();
+        let dpr = AscCommon.AscBrowser.retinaPixelRatio;
+        let maxInt = 2147483647;
+        if (!viewer || !doc || typeof doc.GetPageTransform !== "function"
+            || !viewer.file || !Array.isArray(viewer.file.pages) || !viewer.drawingPages || !rect
+            || ![rect.left, rect.top, rect.right, rect.bottom].every(Number.isFinite)
+            || !isFitRSize(Math.abs(rect.right - rect.left)) || !isFitRSize(Math.abs(rect.bottom - rect.top))
+            || !isFitRSize(dpr) || !isFitRSize(viewer.zoom) || !isFitRSize(viewer.width)
+            || !viewer.parent || !isFitRSize(viewer.parent.offsetHeight)
+            || !viewer.canvas || !isFitRSize(viewer.canvas.width) || !isFitRSize(viewer.canvas.height)
+            || !Number.isFinite(viewer.scrollWidth) || viewer.scrollWidth < 0
+            || !Number.isInteger(viewer.file.maxCanvasSize) || viewer.file.maxCanvasSize < 0
+            || !Number.isFinite(viewer.betweenPages) || viewer.betweenPages < 0
+            || !Number.isFinite(viewer.offsetTop) || viewer.offsetTop < 0)
+            return null;
+
+        let pageIdx = action.GetPageIdx();
+        if (!Number.isInteger(pageIdx) || pageIdx < 0 || !viewer.file.pages[pageIdx] || !viewer.drawingPages[pageIdx])
+            return null;
+
+        let height = viewer.parent.offsetHeight - viewer.scrollWidth;
+        if (!isFitRSize(height))
+            return null;
+
+        let page = viewer.file.pages[pageIdx];
+        if (![page.W, page.H, page.Dpi].every(isFitRSize))
+            return null;
+
+        // Project the existing page transform without changing the live viewer or its rounded layout.
+        let projected = Object.create(viewer);
+        projected.zoom = 1;
+        projected.scrollX = projected.scrollY = projected.documentWidth = 0;
+        projected.drawingPages = [];
+        projected.drawingPages[pageIdx] = {W: page.W * 96 / page.Dpi, H: page.H * 96 / page.Dpi, Y: 0};
+        let bounds = getFitRBounds(doc, projected, pageIdx, rect);
+        if (!bounds)
+            return null;
+
+        let zoom = action.zoom;
+        if (zoom == null)
+            zoom = Math.min(viewer.width / (bounds.right - bounds.left), height / (bounds.bottom - bounds.top));
+        if (!isFitRSize(zoom))
+            return null;
+
+        projected.zoom = zoom;
+        projected.drawingPages = [];
+        projected.documentWidth = 0;
+        let documentHeight = viewer.betweenPages + viewer.offsetTop;
+        for (let i = 0; i < viewer.file.pages.length; i++) {
+            let source = viewer.file.pages[i];
+            if (!source || ![source.W, source.H, source.Dpi].every(isFitRSize))
+                return null;
+
+            let width = Math.floor(source.W * 96 * zoom / source.Dpi);
+            let pageHeight = Math.floor(source.H * 96 * zoom / source.Dpi);
+            let rotation = viewer.getPageRotate(i);
+            if (![0, 90, 180, 270].includes(rotation)
+                || !isFitRSize(width) || width > maxInt || !isFitRSize(pageHeight) || pageHeight > maxInt)
+                return null;
+
+            let rasterWidth = Math.floor(width * dpr + 0.5);
+            let rasterHeight = Math.floor(pageHeight * dpr + 0.5);
+            if (!isFitRSize(rasterWidth) || rasterWidth > maxInt
+                || !isFitRSize(rasterHeight) || rasterHeight > maxInt)
+                return null;
+
+            // Form and annotation canvases use these dimensions without the page raster limit.
+            if (rasterWidth * rasterHeight * 4 > maxInt)
+                return null;
+
+            let limit = viewer.file.maxCanvasSize;
+            if (limit > 0 && (rasterWidth > limit || rasterHeight > limit)) {
+                let ratio = Math.max(rasterWidth / limit, rasterHeight / limit);
+                rasterWidth = Math.min(limit, Math.floor(rasterWidth / ratio + 0.5));
+                rasterHeight = Math.min(limit, Math.floor(rasterHeight / ratio + 0.5));
+            }
+            if (!isFitRSize(rasterWidth) || !isFitRSize(rasterHeight)
+                || rasterWidth * rasterHeight * 4 > maxInt)
+                return null;
+
+            let landscape = rotation === 90 || rotation === 270;
+            projected.documentWidth = Math.max(projected.documentWidth, landscape ? pageHeight : width);
+            projected.drawingPages.push({W: width, H: pageHeight, Y: documentHeight});
+            documentHeight += (landscape ? width : pageHeight) + viewer.betweenPages;
+            if (!Number.isFinite(documentHeight) || documentHeight > maxInt)
+                return null;
+        }
+        projected.documentWidth += Math.floor(4 * dpr);
+        if (!Number.isFinite(projected.documentWidth) || projected.documentWidth > maxInt)
+            return null;
+
+        bounds = getFitRPaintBounds(projected, pageIdx, rect, dpr);
+        if (!bounds || ![bounds.left, bounds.top, bounds.right, bounds.bottom].every(function(value) {
+            return value >= -2147483648 && value <= maxInt;
+        }))
+            return null;
+
+        return {zoom: zoom, x: bounds.left, y: bounds.top};
+    }
+
     CActionGoTo.prototype.GetZoom = function(bSource) {
+        if (!bSource && this.goToType === AscPDF.GOTO_TYPES.fitR) {
+            let target = getFitRTarget(this);
+            return target ? target.zoom : null;
+        }
         if (this.zoom != null || bSource)
             return this.zoom;
 
@@ -289,9 +470,6 @@
         let oViewer     = editor.getDocumentRenderer();
         let nNoZoomH    = oViewer.drawingPages[nPageIdx].H / oViewer.zoom;
         let nNoZoomW    = oViewer.drawingPages[nPageIdx].W / oViewer.zoom;
-
-        let nScaleY = oViewer.drawingPages[nPageIdx].H / oViewer.file.pages[nPageIdx].H / oViewer.zoom;
-        let nScaleX = oViewer.drawingPages[nPageIdx].W / oViewer.file.pages[nPageIdx].W / oViewer.zoom;
 
         switch (this.goToType) {
             case AscPDF.GOTO_TYPES.xyz: // inherit zoom
@@ -314,24 +492,6 @@
                 this.zoom = ((oViewer.canvas.height / (nNoZoomH * AscCommon.AscBrowser.retinaPixelRatio)) * 100 >> 0) / 100;
                 break;
             }
-            case AscPDF.GOTO_TYPES.fitR: { // fit to rect
-                let nRectW = Math.abs((this.rect.right - this.rect.left) * nScaleX * AscCommon.AscBrowser.retinaPixelRatio);
-                let nRectH = Math.abs((this.rect.bottom - this.rect.top) * nScaleY * AscCommon.AscBrowser.retinaPixelRatio);
-
-                let nVerZoom = ((oViewer.canvas.height / (nRectH)) * 100 >> 0) / 100;
-                let nHorZoom = ((oViewer.canvas.width / (nRectW)) * 100 >> 0) / 100;
-
-                let nMinZoom = Math.min(nHorZoom, nVerZoom);
-                
-                // next we calculate width with new potential zoom,
-                // if scroll will be added at these dimensions, then we subtract its width and recalculate zoom
-                let nNewPageW = (oViewer.file.pages[nPageIdx].W * 96 * nMinZoom / oViewer.file.pages[nPageIdx].Dpi) >> 0;
-                if (nNewPageW > oViewer.width) {
-                    nVerZoom = (((oViewer.canvas.height - oViewer.scrollWidth) / (nRectH)) * 100 >> 0) / 100;
-                }
-                
-                this.zoom = Math.max(nHorZoom, nVerZoom);
-            }
         }
 
         return this.zoom;
@@ -342,6 +502,12 @@
     };
     CActionGoTo.prototype.GetPageIdx = function() {
         let oPageInfo = AscCommon.g_oTableId.GetById(this.GetPageId());
+        if (this.goToType === AscPDF.GOTO_TYPES.fitR) {
+            let viewer = Asc.editor.getDocumentRenderer();
+            if (!oPageInfo || typeof oPageInfo.GetIndex !== "function"
+                || !viewer || !viewer.pagesInfo || !Array.isArray(viewer.pagesInfo.pages))
+                return -1;
+        }
         return oPageInfo.GetIndex();
     };
 
@@ -357,7 +523,37 @@
         let oViewer         = Asc.editor.getDocumentRenderer();
         let oField          = this.GetCallerFiled();
         let oDoc            = oField ? oField.GetDocument() : Asc.editor.getPDFDoc();
+        if (this.goToType === AscPDF.GOTO_TYPES.fitR && (!oDoc || typeof oDoc.GetActionsQueue !== "function"))
+            return;
         let oActionsQueue   = oDoc.GetActionsQueue();
+
+        if (this.goToType === AscPDF.GOTO_TYPES.fitR) {
+            if (!oActionsQueue)
+                return;
+            let queued = !!this.GetParent();
+            if (queued)
+                oActionsQueue.SetCurAction(this);
+
+            let inactive = this.GetTriggerType() === PDF_TRIGGERS_TYPES.OnFocus && oField !== oDoc.activeForm;
+            let target = inactive ? null : getFitRTarget(this);
+            if (target) {
+                if (oViewer.zoom !== target.zoom)
+                    oViewer.setZoom(target.zoom, true);
+
+                let disabledPaint = oViewer.disabledPaintOnScroll;
+                oViewer.disabledPaintOnScroll = true;
+                try {
+                    // The page painter truncates scroll offsets to CSS pixels.
+                    oViewer.scrollToXY(Math.round(target.y), Math.round(target.x));
+                } finally {
+                    oViewer.disabledPaintOnScroll = disabledPaint;
+                }
+                oViewer.needRedraw = true;
+            }
+            if (queued)
+                oActionsQueue.Continue();
+            return;
+        }
 
 		if (oField) {
 	        oActionsQueue.SetCurAction(this);

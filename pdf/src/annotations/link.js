@@ -471,7 +471,7 @@
                     actionInfo["page"] = oAction.GetPageIdx();
                     actionInfo["pageId"] = oAction.GetPageId();
                     actionInfo["kind"] = oAction.GetKind();
-                    actionInfo["zoom"] = oAction.GetZoom();
+                    actionInfo["zoom"] = oAction.GetZoom(oAction.GetKind() === AscPDF.GOTO_TYPES.fitR);
                     let oRect = oAction.GetRect();
                     actionInfo["top"] = oRect.top;
                     actionInfo["right"] = oRect.right;

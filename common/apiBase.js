@@ -80,6 +80,8 @@
 		this.documentId          = undefined;
 		this.documentUserId      = undefined;
 		this.documentUrl         = "null";
+		this.apiCreatedAt = Math.floor(Date.now() / 1000);
+		this.sourceDownloadRecovery = null;
 		this.documentUrlChanges  = null;
 		this.documentTokenChanges  = null;
 		this.documentCallbackUrl = undefined;		// URL for sending document information
@@ -1471,6 +1473,49 @@
 	{
 		this.sendEvent("asc_onPrint");
 	};
+	baseEditorsApi.prototype._isExpiredWorkingCopyUrl = function(value, since)
+	{
+		let url;
+		try {
+			url = new URL(value);
+		} catch (err) {
+			return false;
+		}
+		if (!/\/files\/docs\/[^/]+\/working\/\d+\/(?:[^/]+\/)?[^/]+$/.test(url.pathname) || !url.searchParams.get('vo_sig'))
+			return false;
+		const expires = url.searchParams.get('vo_exp');
+		return /^\d+$/.test(expires) && (since === undefined || since <= Number(expires))
+			&& Math.floor(Date.now() / 1000) > Number(expires);
+	};
+	baseEditorsApi.prototype._failWorkingCopyRecovery = function() {
+		this.sourceDownloadRecovery.failed = true;
+		this.sourceDownloadRecovery.waiting = false;
+		this.isRefreshInProgress = false;
+		this.endOpenAction();
+		this.endServerIdWaitAction();
+		this._finishPluginQueuePause(Boolean(this.isDocumentLoadComplete));
+		this.sendEvent("asc_onError", c_oAscError.ID.DownloadError, c_oAscError.Level.Critical);
+	};
+	baseEditorsApi.prototype._requestFreshWorkingCopy = function(downloadFailed)
+	{
+		const recovery = this.sourceDownloadRecovery;
+		if (recovery) {
+			if (recovery.waiting || recovery.failed)
+				return true;
+			if (downloadFailed || this._isExpiredWorkingCopyUrl(this.documentUrl)) {
+				this._failWorkingCopyRecovery();
+				return true;
+			}
+			return false;
+		}
+		// Let the host handle a new frame that already started with an expired URL.
+		if (this.isDocumentLoadComplete || this.documentIsWopi || this.VersionHistory
+			|| !this._isExpiredWorkingCopyUrl(this.documentUrl, this.apiCreatedAt)
+			|| !this.canRefreshFile() || this.isDocumentModified())
+			return false;
+		this.onRefreshFile({waiting: true, failed: false, timer: null});
+		return true;
+	};
 	baseEditorsApi.prototype._getOpenCmd = function()
 	{
 		var rData                  = null;
@@ -1518,7 +1563,7 @@
 	// Open
 	baseEditorsApi.prototype.asc_LoadDocument                    = function(isRepeat)
 	{
-		if (this._isFullSdkLoadFailed)
+		if (this._isFullSdkLoadFailed || this._requestFreshWorkingCopy())
 			return;
 		// Change state type (to opening)
 		this.advancedOptionsAction = AscCommon.c_oAscAdvancedOptionsAction.Open;
@@ -1640,6 +1685,9 @@
 		var t = this;
 		var readyGeneration = this.documentLoadGeneration || 0;
 		this.isDocumentLoadComplete = true;
+		if (this.sourceDownloadRecovery)
+			clearTimeout(this.sourceDownloadRecovery.timer);
+		this.sourceDownloadRecovery = null;
 		if (!window['IS_NATIVE_EDITOR']) {
 			setInterval(function() {t._autoSave();}, 40);
 		}
@@ -2299,6 +2347,10 @@
 			t.endDisconnectAction();
 			t.isRefreshInProgress = false;
 			t.wopiRefreshRequestId = (t.wopiRefreshRequestId || 0) + 1;
+			if (t.sourceDownloadRecovery) {
+				clearTimeout(t.sourceDownloadRecovery.timer);
+				t.sourceDownloadRecovery = null;
+			}
 			t.endServerIdWaitAction();
 			t._finishPluginQueuePause(Boolean(t.isDocumentLoadComplete));
 			if (t.VersionHistory && t.VersionHistory.isRequested) {
@@ -2473,6 +2525,14 @@
 								t._onNeedParams(null, true);
 								break;
 							case "err":
+								if (input["type"] === "open" && Number(input["data"]) === AscCommon.c_oAscServerError.ConvertDownload
+									&& t._requestFreshWorkingCopy(true))
+									return;
+								if (t.sourceDownloadRecovery && !t.sourceDownloadRecovery.waiting) {
+									t.isRefreshInProgress = false;
+									t.endOpenAction();
+									t.endServerIdWaitAction();
+								}
 								if (!t.isDocumentLoadComplete)
 									t._finishPluginQueuePause(false);
 								t.sendEvent("asc_onError",
@@ -3512,6 +3572,10 @@
 		}
 	};
 	baseEditorsApi.prototype._closeDocumentLoad = function(keepServerWaitAction) {
+		if (this.sourceDownloadRecovery) {
+			clearTimeout(this.sourceDownloadRecovery.timer);
+			this.sourceDownloadRecovery = null;
+		}
 		this._runAbortScope(function() {
 			this._abortPendingDocumentLoad(false);
 			this.endOpenAction();
@@ -3632,11 +3696,22 @@
 	 * @param {Asc.asc_CDocInfo} docInfo
 	 */
 	baseEditorsApi.prototype.asc_refreshFile = function (docInfo) {
-		if (this._isFullSdkLoadFailed)
+		const recovery = this.sourceDownloadRecovery;
+		if (this._isFullSdkLoadFailed || (recovery && recovery.failed))
 			return;
 		if (this._flushPdfEndActions)
 			this._flushPdfEndActions();
 		this._pausePluginQueueForRefresh();
+		const renewSource = recovery && recovery.waiting;
+		if (renewSource) {
+			clearTimeout(recovery.timer);
+			recovery.waiting = false;
+			const url = docInfo.get_Url();
+			if (!url || url === this.documentUrl || this._isExpiredWorkingCopyUrl(url) || this.isDocumentModified()) {
+				this._failWorkingCopyRecovery();
+				return;
+			}
+		}
 		let isInfinityLoop;
 		if (this.documentIsWopi) {
 			const newWopi     = docInfo.get_Wopi();
@@ -3654,7 +3729,7 @@
 				this._finishPluginQueuePause(false);
 				throw err;
 			}
-		} else if (isInfinityLoop) {
+		} else if (isInfinityLoop && !renewSource) {
 			this._runAbortScope(function () {
 				this.isRefreshInProgress = false;
 				this._ignoreCurrentConnectionLoadEvents = true;
@@ -3689,9 +3764,12 @@
 	baseEditorsApi.prototype.canRefreshFile = function () {
 		return this.documentIsWopi || this.asc_checkNeedCallback('asc_onRequestRefreshFile');
 	}
-	baseEditorsApi.prototype.onRefreshFile = function () {
+	baseEditorsApi.prototype.onRefreshFile = function (workingCopyRequest) {
 		if (this._isFullSdkLoadFailed)
 			return;
+		if (this.sourceDownloadRecovery)
+			clearTimeout(this.sourceDownloadRecovery.timer);
+		this.sourceDownloadRecovery = workingCopyRequest || null;
 		let t = this;
 		this._pausePluginQueueForRefresh();
 		if (!this.isDocumentLoadComplete) {
@@ -3745,6 +3823,14 @@
 				callback(false, undefined);
 			}
 		} else {
+			if (workingCopyRequest) {
+				const hostResponseTimeoutMs = 120000;
+				workingCopyRequest.timer = setTimeout(function () {
+					if (t.sourceDownloadRecovery === workingCopyRequest && workingCopyRequest.waiting
+						&& t.wopiRefreshRequestId === wopiRequestId)
+						t._failWorkingCopyRecovery();
+				}, hostResponseTimeoutMs);
+			}
 			this.sendEvent("asc_onRequestRefreshFile");
 		}
 	}

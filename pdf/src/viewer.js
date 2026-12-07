@@ -93,6 +93,373 @@
 		Loaded : 2
 	};
 
+	var PDF_WASM_RETRY_DELAYS_MS = [500, 2000];
+	var PDF_WASM_RETRYABLE_STATUSES = {
+		408 : true,
+		500 : true,
+		502 : true,
+		503 : true,
+		504 : true
+	};
+
+	function isCrossContextTypeError(err)
+	{
+		return err instanceof TypeError || Boolean(err && err.name === "TypeError");
+	}
+
+	function isStreamingReadError(err)
+	{
+		return isCrossContextTypeError(err) || Boolean(err && (err.name === "NetworkError" || err.name === "AbortError"));
+	}
+
+	function makePdfWasmError(kind, cause)
+	{
+		return { kind : kind, cause : cause };
+	}
+
+	function cancelFetchResponseBody(response)
+	{
+		if (!response || !response.body || typeof response.body.cancel !== "function")
+			return;
+		try
+		{
+			var cancelResult = response.body.cancel();
+			if (cancelResult && typeof cancelResult.then === "function")
+				cancelResult.then(function(){}, function(){});
+		}
+		catch (err)
+		{
+			// Ignore body cancellation errors so retry scheduling and cleanup proceed.
+		}
+	}
+
+	function cancelUnusedResponseBody(response)
+	{
+		if (!response || response.bodyUsed || (response.body && response.body.locked))
+			return;
+		cancelFetchResponseBody(response);
+	}
+
+	function isStrictWasmMime(response)
+	{
+		if (!response || !response.headers || typeof response.headers.get !== "function")
+			return false;
+		var contentType;
+		try
+		{
+			contentType = response.headers.get("Content-Type");
+		}
+		catch (err)
+		{
+			return false;
+		}
+		if (typeof contentType !== "string")
+			return false;
+		return contentType.trim().toLowerCase() === "application/wasm";
+	}
+
+	function loadPdfWasm(url, imports, signal, isCurrent, onTimer)
+	{
+		function isCancelled()
+		{
+			return Boolean((signal && signal.aborted) || (typeof isCurrent === "function" && !isCurrent()));
+		}
+
+		function getWebAssembly()
+		{
+			if (typeof window !== "undefined" && window && window["WebAssembly"])
+				return window["WebAssembly"];
+			return typeof WebAssembly !== "undefined" ? WebAssembly : null;
+		}
+
+		function waitRetryDelay(delayMs)
+		{
+			return new Promise(function(resolve, reject)
+			{
+				if (isCancelled())
+				{
+					reject(makePdfWasmError("abort"));
+					return;
+				}
+				var done = false;
+				var timerId = null;
+				var cleanup = function()
+				{
+					if (timerId !== null)
+					{
+						clearTimeout(timerId);
+						timerId = null;
+					}
+					if (signal && typeof signal.removeEventListener === "function")
+						signal.removeEventListener("abort", onAbort);
+					if (typeof onTimer === "function")
+						onTimer(null);
+				};
+				var onAbort = function()
+				{
+					if (done)
+						return;
+					done = true;
+					cleanup();
+					reject(makePdfWasmError("abort"));
+				};
+				if (signal && typeof signal.addEventListener === "function")
+					signal.addEventListener("abort", onAbort);
+				timerId = setTimeout(function()
+				{
+					if (done)
+						return;
+					done = true;
+					cleanup();
+					if (isCancelled())
+						reject(makePdfWasmError("abort"));
+					else
+						resolve();
+				}, delayMs);
+				if (typeof onTimer === "function")
+					onTimer(onAbort);
+			});
+		}
+
+		function instantiateCompiledModule(module)
+		{
+			if (isCancelled())
+				return Promise.reject(makePdfWasmError("abort"));
+			var wasmApi = getWebAssembly();
+			if (!wasmApi || typeof wasmApi["instantiate"] !== "function")
+				return Promise.reject(makePdfWasmError("init", new Error("WebAssembly.instantiate unavailable")));
+			var instantiatePromise;
+			try
+			{
+				instantiatePromise = wasmApi["instantiate"](module, imports);
+			}
+			catch (err)
+			{
+				return Promise.reject(isCancelled() ? makePdfWasmError("abort", err) : makePdfWasmError("init", err));
+			}
+			return Promise.resolve(instantiatePromise).then(
+				function(result)
+				{
+					if (isCancelled())
+						return Promise.reject(makePdfWasmError("abort"));
+					var instance = (result && result.instance) ? result.instance : result;
+					return { instance : instance, module : module };
+				},
+				function(err)
+				{
+					return Promise.reject(isCancelled() ? makePdfWasmError("abort", err) : makePdfWasmError("init", err));
+				}
+			);
+		}
+
+		function compileAndInstantiateBytes(bytes)
+		{
+			if (isCancelled())
+				return Promise.reject(makePdfWasmError("abort"));
+			var wasmApi = getWebAssembly();
+			if (!wasmApi)
+				return Promise.reject(makePdfWasmError("init", new Error("WebAssembly unavailable")));
+			if (typeof wasmApi["compile"] === "function")
+			{
+				var compilePromise;
+				try
+				{
+					compilePromise = wasmApi["compile"](bytes);
+				}
+				catch (err)
+				{
+					return Promise.reject(isCancelled() ? makePdfWasmError("abort", err) : makePdfWasmError("init", err));
+				}
+				return Promise.resolve(compilePromise).then(
+					function(module)
+					{
+						return instantiateCompiledModule(module);
+					},
+					function(err)
+					{
+						return Promise.reject(isCancelled() ? makePdfWasmError("abort", err) : makePdfWasmError("init", err));
+					}
+				);
+			}
+			if (typeof wasmApi["instantiate"] !== "function")
+				return Promise.reject(makePdfWasmError("init", new Error("WebAssembly.instantiate unavailable")));
+			var instantiateBytesPromise;
+			try
+			{
+				instantiateBytesPromise = wasmApi["instantiate"](bytes, imports);
+			}
+			catch (err)
+			{
+				return Promise.reject(isCancelled() ? makePdfWasmError("abort", err) : makePdfWasmError("init", err));
+			}
+			return Promise.resolve(instantiateBytesPromise).then(
+				function(result)
+				{
+					if (isCancelled())
+						return Promise.reject(makePdfWasmError("abort"));
+					return {
+						instance : (result && result.instance) ? result.instance : result,
+						module : (result && result.module) ? result.module : undefined
+					};
+				},
+				function(err)
+				{
+					return Promise.reject(isCancelled() ? makePdfWasmError("abort", err) : makePdfWasmError("init", err));
+				}
+			);
+		}
+
+		function runAttempt(attemptIndex)
+		{
+			if (isCancelled())
+				return Promise.reject(makePdfWasmError("abort"));
+
+			function retryOrFail(err)
+			{
+				if (isCancelled())
+					return Promise.reject(makePdfWasmError("abort", err));
+				if (attemptIndex < PDF_WASM_RETRY_DELAYS_MS.length)
+				{
+					var delayMs = PDF_WASM_RETRY_DELAYS_MS[attemptIndex];
+					return waitRetryDelay(delayMs).then(function()
+					{
+						return runAttempt(attemptIndex + 1);
+					});
+				}
+				return Promise.reject(makePdfWasmError("load", err));
+			}
+
+			var fetchOptions = { credentials : "same-origin" };
+			if (attemptIndex > 0)
+				fetchOptions.cache = "reload";
+			if (signal)
+				fetchOptions.signal = signal;
+
+			var fetchPromise;
+			try
+			{
+				if (typeof window === "undefined" || !window || typeof window.fetch !== "function")
+					throw new Error("window.fetch unavailable");
+				fetchPromise = window.fetch.call(window, url, fetchOptions);
+			}
+			catch (err)
+			{
+				return Promise.reject(isCancelled() ? makePdfWasmError("abort", err) : makePdfWasmError("load", err));
+			}
+
+			return Promise.resolve(fetchPromise).then(
+				function(response)
+				{
+					if (isCancelled())
+					{
+						cancelFetchResponseBody(response);
+						return Promise.reject(makePdfWasmError("abort"));
+					}
+
+					if (!response || typeof response.status !== "number")
+					{
+						cancelFetchResponseBody(response);
+						return Promise.reject(makePdfWasmError("load", new Error("Invalid fetch response")));
+					}
+
+					if (response.status !== 200)
+					{
+						cancelFetchResponseBody(response);
+						var statusErr = new Error("Unexpected HTTP status: " + response.status);
+						if (PDF_WASM_RETRYABLE_STATUSES[response.status])
+							return retryOrFail(statusErr);
+						return Promise.reject(makePdfWasmError("load", statusErr));
+					}
+
+					if (response.bodyUsed || (response.body && response.body.locked))
+						return Promise.reject(makePdfWasmError("load", new Error("Response body is already used or locked")));
+
+					var wasmApi = getWebAssembly();
+					var canStream = Boolean(
+						response.body &&
+						wasmApi &&
+						typeof wasmApi["compileStreaming"] === "function" &&
+						isStrictWasmMime(response)
+					);
+
+					if (canStream)
+					{
+						var streamPromise;
+						try
+						{
+							streamPromise = wasmApi["compileStreaming"](response);
+						}
+						catch (err)
+						{
+							cancelUnusedResponseBody(response);
+							if (isCancelled())
+								return Promise.reject(makePdfWasmError("abort", err));
+							if (isStreamingReadError(err))
+								return retryOrFail(err);
+							return Promise.reject(makePdfWasmError("init", err));
+						}
+						return Promise.resolve(streamPromise).then(
+							function(module)
+							{
+								return instantiateCompiledModule(module);
+							},
+							function(err)
+							{
+								cancelUnusedResponseBody(response);
+								if (isCancelled())
+									return Promise.reject(makePdfWasmError("abort", err));
+								if (isStreamingReadError(err))
+									return retryOrFail(err);
+								return Promise.reject(makePdfWasmError("init", err));
+							}
+						);
+					}
+
+					if (typeof response.arrayBuffer !== "function")
+					{
+						cancelFetchResponseBody(response);
+						return Promise.reject(makePdfWasmError("load", new Error("Response.arrayBuffer unavailable")));
+					}
+
+					var bufferPromise;
+					try
+					{
+						bufferPromise = response.arrayBuffer();
+					}
+					catch (err)
+					{
+						cancelUnusedResponseBody(response);
+						if (isCancelled())
+							return Promise.reject(makePdfWasmError("abort", err));
+						return retryOrFail(err);
+					}
+					return Promise.resolve(bufferPromise).then(
+						function(bytes)
+						{
+							return compileAndInstantiateBytes(bytes);
+						},
+						function(err)
+						{
+							if (isCancelled())
+								return Promise.reject(makePdfWasmError("abort", err));
+							return retryOrFail(err);
+						}
+					);
+				},
+				function(err)
+				{
+					if (isCancelled())
+						return Promise.reject(makePdfWasmError("abort", err));
+					if (isCrossContextTypeError(err))
+						return retryOrFail(err);
+					return Promise.reject(makePdfWasmError("load", err));
+				}
+			);
+		}
+
+		return runAttempt(0);
+	}
+
 	// zoom mode
 	var ZoomMode = {
 		Custom : 0,
@@ -885,20 +1252,62 @@
 			}
 		};
 
-		this._releaseModuleScript = function(cycle)
+		this._releaseModuleScript = function(cycle, abortWasm)
 		{
 			var attempt = cycle.attempt;
 			cycle.attempt = null;
-			if (!attempt || !attempt.script)
+			if (!attempt)
+				return;
+
+			var cancelTimer = attempt.wasmCancelTimer;
+			attempt.wasmCancelTimer = null;
+			var controller = attempt.wasmAbortController;
+			attempt.wasmAbortController = null;
+			if (abortWasm !== false)
+			{
+				if (cancelTimer)
+				{
+					try
+					{
+						cancelTimer();
+					}
+					catch (err)
+					{
+						// Ignore timer cancellation errors during cleanup.
+					}
+				}
+				if (controller)
+				{
+					try
+					{
+						controller.abort();
+					}
+					catch (err)
+					{
+						// Ignore abort errors during cleanup.
+					}
+				}
+			}
+
+			if (!attempt.script)
 				return;
 
 			var script = attempt.script;
 			script.onerror = null;
 			if (script.parentNode)
-				script.parentNode.removeChild(script);
+			{
+				try
+				{
+					script.parentNode.removeChild(script);
+				}
+				catch (err)
+				{
+					// Ignore DOM removal errors during cleanup.
+				}
+			}
 		};
 
-		this._clearModuleLoad = function(cycle, state)
+		this._clearModuleLoad = function(cycle, state, abortWasm)
 		{
 			this._moduleLoad = null;
 			this.moduleState = state;
@@ -907,7 +1316,7 @@
 			var viewer = window["AscViewer"];
 			if (cycle.legacyReady && viewer["onLoadModule"] === cycle.legacyReady)
 				delete viewer["onLoadModule"];
-			this._releaseModuleScript(cycle);
+			this._releaseModuleScript(cycle, abortWasm === undefined ? state !== ModuleState.Loaded : abortWasm);
 		};
 
 		this._getModuleOpenGuard = function(state, openId)
@@ -932,13 +1341,17 @@
 			var api = this.Api;
 			// Insertion and the compatibility engine can finish inside openDocument.
 			setTimeout(function() {
-				if (isCurrent())
+				if (isCurrent() && api && api._finishPdfEngineLoadFailure)
 					api._finishPdfEngineLoadFailure(isCurrent, errorCode);
 			}, 0);
 		};
 
 		this._failModuleLoad = function(cycle, errorCode)
 		{
+			// Embedded viewer drops unrecognized codes in default: return; keep -82 until web-apps handles -1204/-1205.
+			if (this.Api && this.Api.isEmbedVersion &&
+				(errorCode === Asc.c_oAscError.ID.PdfWasmLoadError || errorCode === Asc.c_oAscError.ID.PdfWasmInitError))
+				errorCode = Asc.c_oAscError.ID.ConvertationOpenError;
 			var hasPendingFile = this._fileData != null;
 			var isCurrent = this._getModuleOpenGuard(ModuleState.None, this._moduleOpenId);
 			this._fileData = null;
@@ -964,7 +1377,10 @@
 			if (this.moduleState === ModuleState.Loaded)
 				return;
 			window["AscViewer"]["InitializeFonts"](this.Api.baseFontsPath);
-			this.moduleState = ModuleState.Loaded;
+			if (this._moduleLoad && this._clearModuleLoad)
+				this._clearModuleLoad(this._moduleLoad, ModuleState.Loaded, true);
+			else
+				this.moduleState = ModuleState.Loaded;
 
 			var data = this._fileData;
 			var password = this._filePassword;
@@ -978,7 +1394,13 @@
 		{
 			var viewer = this;
 			var engine = window["AscViewer"];
-			var attempt = { script: null, started: false };
+			var attempt = {
+				script: null,
+				started: false,
+				wasmStarted: false,
+				wasmAbortController: null,
+				wasmCancelTimer: null
+			};
 			cycle.attempt = attempt;
 			function isCurrent()
 			{
@@ -1011,10 +1433,12 @@
 				}, cycle.delays[cycle.retryIndex++]);
 			}
 
-			function failInitialization()
+			function failInitialization(kind)
 			{
 				if (isCurrent())
-					viewer._failModuleLoad(cycle, Asc.c_oAscError.ID.ConvertationOpenError);
+					viewer._failModuleLoad(cycle, cycle.useWasm && kind === "init"
+						? Asc.c_oAscError.ID.PdfWasmInitError
+						: Asc.c_oAscError.ID.ConvertationOpenError);
 			}
 
 			function ready()
@@ -1035,7 +1459,7 @@
 				}
 				catch (error)
 				{
-					failInitialization();
+					failInitialization("init");
 					return;
 				}
 				if (!isCurrent())
@@ -1082,6 +1506,48 @@
 								return false;
 							attempt.started = true;
 							return true;
+						},
+						"start": function(wasmUrl, imports, receiveInstance) {
+							if (!isCurrent() || attempt.wasmStarted)
+								return;
+							attempt.wasmStarted = true;
+							attempt.started = true;
+
+							var controller = (typeof AbortController === "function") ? new AbortController() : null;
+							attempt.wasmAbortController = controller;
+							var signal = controller ? controller.signal : null;
+
+							loadPdfWasm(wasmUrl, imports, signal, isCurrent, function(cancelFn) {
+								attempt.wasmCancelTimer = isCurrent() ? cancelFn : null;
+							}).then(
+								function(result) {
+									if (!isCurrent())
+										return;
+									try
+									{
+										receiveInstance(result.instance, result.module);
+									}
+									catch (err)
+									{
+										failInitialization("init");
+										return;
+									}
+									if (isCurrent())
+										failInitialization("init");
+								},
+								function(err) {
+									if (!isCurrent())
+										return;
+									if (err && err.kind === "abort")
+										return;
+									if (err && err.kind === "init")
+									{
+										viewer._failModuleLoad(cycle, Asc.c_oAscError.ID.PdfWasmInitError);
+										return;
+									}
+									viewer._failModuleLoad(cycle, Asc.c_oAscError.ID.PdfWasmLoadError);
+								}
+							);
 						},
 						"ready": ready,
 						"failInitialization": failInitialization
@@ -1130,10 +1596,11 @@
 				return false;
 
 			var wasm = window["WebAssembly"];
-			var useWasm = wasm && typeof wasm["Memory"] === "function" &&
-				(typeof wasm["instantiateStreaming"] === "function" || typeof wasm["instantiate"] === "function");
+			var useWasm = Boolean(wasm && typeof wasm["Memory"] === "function" &&
+				(typeof wasm["instantiateStreaming"] === "function" || typeof wasm["instantiate"] === "function"));
 			var cycle = {
 				src: window["AscViewer"]["baseEngineUrl"] + (useWasm ? "drawingfile.js" : "drawingfile_ie.js"),
+				useWasm: useWasm,
 				managed: !this.Api.isSeparateModule && "currentScript" in document,
 				delays: [500, 2000],
 				retryIndex: 0,

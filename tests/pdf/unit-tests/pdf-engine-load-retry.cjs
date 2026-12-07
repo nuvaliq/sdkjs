@@ -87,6 +87,8 @@ function harness(options = {}) {
 		AscFormat: { InitClass() {} },
 		AscDFH: {},
 		AscFonts: { getSymbolRanges: () => [] },
+		URL,
+		AbortController,
 		atob, console,
 		setImmediate,
 		setTimeout(fn, delay = 0) {
@@ -356,13 +358,14 @@ test('rejects obsolete script execution and runtime callbacks', async () => {
 	// Case 2: already-started script whose WASM fetch resolves after close and replacement.
 	let resolveOld;
 	let requests = 0;
+	let compileCalls = 0;
 	let instantiateCalls = 0;
 	const trackedWebAssembly = {
 		Memory: WebAssembly.Memory,
 		RuntimeError: WebAssembly.RuntimeError,
-		instantiateStreaming(...args) {
-			++instantiateCalls;
-			return WebAssembly.instantiateStreaming(...args);
+		compileStreaming(...args) {
+			++compileCalls;
+			return WebAssembly.compileStreaming(...args);
 		},
 		instantiate(...args) {
 			++instantiateCalls;
@@ -391,6 +394,7 @@ test('rejects obsolete script execution and runtime callbacks', async () => {
 	env.sandbox.AscViewer['onLoadModule']?.();
 	resolveOld(new Response(wasm, { headers: { 'Content-Type': 'application/wasm' } }));
 	await new Promise(resolve => setTimeout(resolve, 30));
+	assert.equal(compileCalls, 0);
 	assert.equal(instantiateCalls, 0);
 	assert.deepEqual(env.opened, []);
 	assert.deepEqual(env.errors, []);
@@ -398,6 +402,7 @@ test('rejects obsolete script execution and runtime callbacks', async () => {
 	env.execute(env.scripts[1]);
 	await settle(() => env.opened.length === 1);
 	assert.equal(requests, 2);
+	assert.equal(compileCalls, 1);
 	assert.equal(instantiateCalls, 1);
 	assert.deepEqual(env.opened, ['B']);
 	assert.deepEqual(env.errors, []);
@@ -511,7 +516,7 @@ test('keeps managed initialization errors with their owner', async () => {
 			env.execute(env.scripts[0]);
 			await settle(() => env.timers.size > 0);
 			env.tick(0);
-			assertCritical(env, -82);
+			assertCritical(env, ie ? -82 : -1205);
 			assert.equal(env.scripts.length, 1);
 
 			const openError = harness({ ie });
@@ -525,21 +530,32 @@ test('keeps managed initialization errors with their owner', async () => {
 			assert.equal(openError.viewer.checkModule(), true);
 		}
 
-		// WASM fetch failure and HTTP error report -82 through pdfEngineFailed and reset the cycle.
-		for (const failFetch of [
-			() => Promise.reject(new Error('wasm network error')),
-			() => Promise.resolve(new Response('missing', { status: 500 }))
+		// Managed HTTP WASM load failures report -1204 (retrying HTTP 500) and reset the cycle.
+		for (const scenario of [
+			{
+				failFetch: () => Promise.reject(new Error('wasm unexpected fetch error')),
+				retryDelays: []
+			},
+			{
+				failFetch: () => Promise.resolve(new Response('missing', { status: 500 })),
+				retryDelays: [500, 2000]
+			}
 		]) {
 			let failWasm = true;
 			const wasmFail = harness({ fetch: () => (failWasm
-				? failFetch()
+				? scenario.failFetch()
 				: Promise.resolve(new Response(wasm, { headers: { 'Content-Type': 'application/wasm' } }))) });
 			wasmFail.viewer.open('A');
 			wasmFail.execute(wasmFail.scripts[0]);
-			await settle(() => wasmFail.timers.size > 0);
+			for (const delay of scenario.retryDelays) {
+				await settle(() => [...wasmFail.timers.values()].some(t => t.delay === delay));
+				assert.deepEqual(wasmFail.errors, []);
+				wasmFail.tick(delay);
+			}
+			await settle(() => [...wasmFail.timers.values()].some(t => t.delay === 0));
 			assert.deepEqual(wasmFail.errors, []);
 			wasmFail.tick(0);
-			assertCritical(wasmFail, -82);
+			assertCritical(wasmFail, -1204);
 			failWasm = false;
 			wasmFail.viewer.open('B');
 			wasmFail.execute(wasmFail.scripts[1]);

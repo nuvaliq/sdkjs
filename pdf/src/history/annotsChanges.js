@@ -687,11 +687,51 @@ CChangesPDFAnnotCommentData.prototype.Type = AscDFH.historyitem_Pdf_Annot_Commen
 CChangesPDFAnnotCommentData.prototype.private_SetValue = function(Value)
 {
 	let oComment = this.Class;
-	oComment.EditCommentData(Value);
+	oComment.EditCommentData(Value, true);
 };
 CChangesPDFAnnotCommentData.prototype.private_CreateObject = function()
 {
 	return new AscCommon.CCommentData();
+};
+
+// The first three flags and both comment objects keep their original wire layout.
+// Bit 3 marks the PDF creation dates appended in the same order as the comment trees.
+CChangesPDFAnnotCommentData.prototype.WriteToBinary = function(writer)
+{
+	let flags = 8;
+	if (this.Color) flags |= 1;
+	if (this.New === undefined) flags |= 2;
+	if (this.Old === undefined) flags |= 4;
+	writer.WriteLong(flags);
+	if (this.New) this.New.Write_ToBinary(writer);
+	if (this.Old) this.Old.Write_ToBinary(writer);
+
+	function writeDates(data) {
+		writer.WriteBool(data.pdfCreationDate !== undefined);
+		if (data.pdfCreationDate !== undefined) {
+			writer.WriteString2(data.pdfCreationDate === null ? "" : data.pdfCreationDate);
+		}
+		data.m_aReplies.forEach(writeDates);
+	}
+	if (this.New) writeDates(this.New);
+	if (this.Old) writeDates(this.Old);
+};
+CChangesPDFAnnotCommentData.prototype.ReadFromBinary = function(reader)
+{
+	let start = reader.GetCurPos();
+	let flags = reader.GetLong();
+	reader.Seek2(start);
+	AscDFH.CChangesBaseObjectProperty.prototype.ReadFromBinary.call(this, reader);
+	if (!(flags & 8)) return;
+
+	function readDates(data) {
+		if (reader.GetBool()) {
+			data.pdfCreationDate = reader.GetString2() || null;
+		}
+		data.m_aReplies.forEach(readDates);
+	}
+	if (this.New) readDates(this.New);
+	if (this.Old) readDates(this.Old);
 };
 
 /**

@@ -279,7 +279,9 @@
 
 
 			// pdf forms
-			PDFFormsLocked: -1200
+			PDFFormsLocked: -1200,
+			PdfWasmLoadError: -1204,
+			PdfWasmInitError: -1205
 		}
 	};
 
@@ -468,6 +470,8 @@
 	prot['DocumentAndChangeMismatch']        = prot.DocumentAndChangeMismatch;
 	prot['EditProtectedRange']               = prot.EditProtectedRange;
 	prot['PDFFormsLocked']                   = prot.PDFFormsLocked;
+	prot['PdfWasmLoadError']                 = prot.PdfWasmLoadError;
+	prot['PdfWasmInitError']                 = prot.PdfWasmInitError;
 
 	prot['MacroUnavailableWarning']                   = prot.MacroUnavailableWarning;
 

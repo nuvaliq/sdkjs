@@ -823,7 +823,10 @@
 
         let oMainComm = this._replies[0];
         oAscCommData.asc_putText(oMainComm.GetContents());
-        oAscCommData.asc_putOnlyOfficeTime(oMainComm.GetModDate().toString());
+        let modDate = oMainComm.GetModDate();
+        if (modDate != null) {
+            oAscCommData.asc_putOnlyOfficeTime(modDate.toString());
+        }
         oAscCommData.asc_putUserId(this.GetUserId());
         oAscCommData.asc_putUserName(oMainComm.GetAuthor());
         oAscCommData.asc_putSolved(false);

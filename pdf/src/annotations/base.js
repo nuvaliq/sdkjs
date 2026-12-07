@@ -191,14 +191,12 @@
         aQuads && oCopy.SetQuads(aQuads);
 
         // copy replies
-        let oAscCommData = this.GetAscCommentData();
-        if (oAscCommData) {
-            let oCommentData = new AscCommon.CCommentData();
-            oCommentData.Read_FromAscCommentData(oAscCommData);
-            if (false == this.IsFreeText()) {
+        let oCommentData = getCommentSnapshot(this);
+        if (oCommentData) {
+            if (this.IsUseContentAsComment()) {
                 oCommentData.SetUserData(oCopy.GetId());
             }
-            oCopy.EditCommentData(oCommentData)
+            oCopy.EditCommentData(oCommentData);
         }
 
         return oCopy;
@@ -207,8 +205,10 @@
     CAnnotationBase.prototype.AddReplyByCommentData = function(CommentData, nPos) {
         let oReply = new AscPDF.CAnnotationText(AscCommon.CreateGUID(), this.GetRect().slice(), this.GetDocument());
 
-        oReply.SetCreationDate(CommentData.m_sOOTime);
-        oReply.SetModDate(CommentData.m_sOOTime);
+        let modDate = CommentData.m_sOOTime === "" ? undefined : CommentData.m_sOOTime;
+        let creationDate = CommentData.pdfCreationDate;
+        oReply.SetCreationDate(creationDate === undefined ? modDate : creationDate);
+        oReply.SetModDate(modDate);
         oReply.SetAuthor(CommentData.m_sUserName);
         oReply.SetUserId(CommentData.m_sUserId);
         oReply.SetDisplay(window["AscPDF"].Api.Types.display["visible"]);
@@ -217,7 +217,7 @@
         oReply.SetContents(CommentData.m_sText);
         oReply._wasChanged = true;
         
-        if (!nPos) {
+        if (nPos == null) {
             nPos = this._replies.length;
         }
 
@@ -379,10 +379,8 @@
         return this._borderWidth;
     };
     CAnnotationBase.prototype.FillCommentsDataFrom = function(oAnnot) {
-        let oCurAscCommData = oAnnot.GetAscCommentData();
-        let oCurData = oCurAscCommData ? new AscCommon.CCommentData() : undefined;
+        let oCurData = getCommentSnapshot(oAnnot);
         if (oCurData) {
-            oCurData.Read_FromAscCommentData(oCurAscCommData);
             oCurData.SetUserData(this.GetId());
             oCurData.SetSolved(false);
 
@@ -1210,12 +1208,44 @@
         this.EditCommentData(undefined);
         this.SetContents(undefined);
     };
-    CAnnotationBase.prototype.EditCommentData = function(oCommentData) {
+    function getCommentSnapshot(annot, editedData) {
+        let ascData = annot.GetAscCommentData();
+        if (!ascData) {
+            return undefined;
+        }
+
+        let snapshot = new AscCommon.CCommentData();
+        snapshot.Read_FromAscCommentData(ascData);
+
+        // Comment data exposes modification time only. Keep the independent PDF creation date for copy and history.
+        const byId = new Map();
+        function indexAnnotation(item) {
+            byId.set(item.GetId(), item);
+            item.GetReplies().forEach(indexAnnotation);
+        }
+        function captureDates(data) {
+            let item = byId.get(data.m_sUserData);
+            if (item && data.pdfCreationDate === undefined) {
+                let created = item.GetCreationDate();
+                data.pdfCreationDate = created == null ? null : String(created);
+                let modified = item.GetModDate();
+                if ((data.m_sOOTime == null || data.m_sOOTime === "") && modified != null) {
+                    data.m_sOOTime = String(modified);
+                }
+            }
+            data.m_aReplies.forEach(captureDates);
+        }
+        indexAnnotation(annot);
+        captureDates(snapshot);
+        if (editedData) {
+            captureDates(editedData);
+        }
+        return snapshot;
+    }
+    CAnnotationBase.prototype.EditCommentData = function(oCommentData, fromHistory) {
         let oDoc = this.GetDocument();
 
-        let oCurAscCommData = this.GetAscCommentData();
-        let oCurData = oCurAscCommData ? new AscCommon.CCommentData() : undefined;
-		oCurData && oCurData.Read_FromAscCommentData(oCurAscCommData);
+        let oCurData = getCommentSnapshot(this, fromHistory ? undefined : oCommentData);
 
         AscCommon.History.Add(new CChangesPDFAnnotCommentData(this, oCurData, oCommentData));
         this.SetWasChanged(true, false);
@@ -1243,7 +1273,10 @@
         }
 
         if (oFirstCommToEdit.GetContents() != oCommentData.m_sText) {
-            oFirstCommToEdit.SetModDate(oCommentData.m_sOOTime);
+            let modDate = oCommentData.m_sOOTime;
+            if (fromHistory || (modDate != null && modDate !== "")) {
+                oFirstCommToEdit.SetModDate(modDate === "" ? undefined : modDate);
+            }
             oFirstCommToEdit.SetAuthor(oCommentData.m_sUserName);
             oFirstCommToEdit.SetUserId(oCommentData.m_sUserId);
             oFirstCommToEdit.SetContents(oCommentData.m_sText);
@@ -1262,7 +1295,7 @@
             });
 
             if (oReplyCommentData) {
-                oReply.EditCommentData(oReplyCommentData);
+                oReply.EditCommentData(oReplyCommentData, fromHistory);
                 aRepliesToBeChanged.push(oReply);
             }
             else {
@@ -1274,12 +1307,14 @@
             this._replies.splice(this._replies.indexOf(aReplyToDel[i]), 1);
         }
 
+        // FreeText and captioned lines keep the main comment in the first reply slot.
+        const replyOffset = oFirstCommToEdit === this ? 0 : 1;
         for (let i = 0; i < oCommentData.m_aReplies.length; i++) {
             oReplyCommentData = oCommentData.m_aReplies[i];
             if (!this._replies.find(function(reply) {
                 return oReplyCommentData.m_sUserData == reply.GetId();
             })) {
-               this.AddReplyByCommentData(oReplyCommentData, i);
+                this.AddReplyByCommentData(oReplyCommentData, i + replyOffset);
             }
         }
         AscCommon.History.EndNoHistoryMode();

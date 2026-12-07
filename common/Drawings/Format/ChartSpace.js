@@ -869,12 +869,16 @@ function(window, undefined) {
 		if(this.axis && this.axis.getObjectType() === AscDFH.historyitem_type_SerAx) {
 			bNeedMaxWidth = true;
 		}
-		if (Array.isArray(this.aLabels) && this.aLabels.length > 0) {
+		const aLabels = this.aLabels;
+		if (aLabels.length > 0) {
+			this.aLabels = new Array(aLabels.length).fill(null);
 			let jump = 0;
-			const end = this.aLabels.length > 0 && scaler ? this.aLabels.length - 1 : this.aLabels.length;
+			const end = scaler ? aLabels.length - 1 : aLabels.length;
 			for (let i = 0; i < end; i += jump) {
-				if (this.aLabels[i]) {
-					var oLabel = this.aLabels[i];
+				jump = skipCond(oLabelParams, aLabels[i]);
+				if (aLabels[i]) {
+					var oLabel = aLabels[i];
+					this.aLabels[i] = oLabel;
 					var oContent = oLabel.tx.rich.content;
 					oContent.Reset(0, 0, fContentWidth, 20000.0);
 					oContent.Recalculate_Page(0, true);
@@ -910,7 +914,6 @@ function(window, undefined) {
 					}
 				}
 
-				jump = skipCond(oLabelParams);
 				fCurX += (jump * (fInterval * (scaler ? scaler : 1)));
 			}
 		}
@@ -1016,7 +1019,7 @@ function(window, undefined) {
 			return sanitized;
 		}
 
-		this.aLabels = aLabels;
+		this.aLabels = new Array(aLabels.length).fill(null);
 		const sanitizedLabels = sanitizeLabels(aLabels, oLabelParams && oLabelParams.valid && oLabelParams.isUserDefinedTickSkip);
 		const fNewInterval = (aLabels.length * fInterval) / (sanitizedLabels.length > 0 ? sanitizedLabels.length : 1);
 
@@ -1291,8 +1294,10 @@ function(window, undefined) {
 			// find width of three dots
 			const nThreeDotWidth = findDotWidth(sanitizedLabels) * 3;
 			for (let i = 0; i < sanitizedLabels.length; i += jump) {
+				jump = skipCond(oLabelParams, sanitizedLabels[i]);
 				if (sanitizedLabels[i]) {
 					const oLabel = sanitizedLabels[i];
+					this.aLabels[oLabel.idx] = oLabel;
 
 					//adjust text settings such as slicing and aligning
 					const oSize = resizeLabel(oLabel, rotatedMaxWidth, rotatedMaxHeight, nThreeDotWidth);
@@ -1340,7 +1345,6 @@ function(window, undefined) {
 					}
 				}
 
-				jump = skipCond(oLabelParams);
 				fCurX += (jump * fNewInterval);
 			}
 		}
@@ -1632,7 +1636,7 @@ function(window, undefined) {
 		return isRot && rot >= -halfRange && rot <= halfRange ? - (Math.PI * rot) / fullRange : Math.PI / 4.0;
 	}
 
-	function skipCond (oLabelParams) {
+	function skipCond (oLabelParams, oLabel) {
 		if (!oLabelParams) {
 			return 1;
 		}
@@ -1648,6 +1652,11 @@ function(window, undefined) {
 
 		const nLblTickSkip = oLabelParams.nLblTickSkip;
 		const nAxisType = oLabelParams.nAxisType;
+		// Mirror getLabelsForAxis: an empty or missing label does not start a new interval.
+		if (nAxisType === AscDFH.historyitem_type_CatAx && oLabelParams.isUserDefinedTickSkip
+			&& nLblTickSkip > 1 && (!oLabel || oLabel.tx.rich.content.IsEmpty())) {
+			return 1;
+		}
 		const oStartingDate = oLabelParams.oStartingDate;
 		const currentDay = oLabelParams.oStartingDate ? oStartingDate.getDate() : 0;
 		const currentMonth = oLabelParams.oStartingDate ? oStartingDate.getMonth() : 0;
