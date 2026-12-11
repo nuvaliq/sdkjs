@@ -6420,7 +6420,7 @@ function(window, undefined) {
 							if (oCurPts) {
 								const trendline = oSeries.getLastTrendline();
 								const forward = trendline && trendline.forward ? trendline.forward : 0;
-								const newNPtsLength = oCurPts.ptCount + forward;
+								const newNPtsLength = oCurPts.getPtCount() + forward;
 								nPtsLength = Math.max(nPtsLength, newNPtsLength);
 							}
 						}
@@ -7805,8 +7805,72 @@ function(window, undefined) {
 				}
 			}
 			let calc_entry, union_marker, entry;
-			let max_width = 0, cur_width, max_font_size = 0, cur_font_size, ser, b_line_series;
-			let b_no_line_series = false;
+			let max_font_size = 0, cur_font_size, ser, b_line_series;
+			let legendTextTemplate;
+			let createPointLegendEntry;
+			const legendTextMeasurements = new Map();
+			const measureText = (text, width) => ({
+				width: text.getMaxContentWidth(width, true),
+				height: text.getSummaryHeight(),
+				heightWithSpacing: text.getSummaryHeight3()
+			});
+			const measureEntryText = (entry, width) => {
+				const text = entry.txBody || (entry.styledEntry && entry.styledEntry.txBody);
+				if (text) {
+					return measureText(text, width);
+				}
+				if (!legendTextMeasurements.has(width)) {
+					legendTextMeasurements.set(width, new Map());
+				}
+				const measurements = legendTextMeasurements.get(width);
+				if (!measurements.has(entry.label)) {
+					const run = legendTextTemplate.content.Content[0].Content[0];
+					run.ClearContent();
+					run.AddText(entry.label);
+					measurements.set(entry.label, measureText(legendTextTemplate, width));
+				}
+				return measurements.get(entry.label);
+			};
+			const limitLineMarkerPen = pen => {
+				// Limit the legend line thickness to the Excel maximum in EMUs.
+				if (pen && AscFormat.isRealNumber(pen.w) && pen.w > 133000) {
+					pen.w = 133000;
+				}
+			};
+			const recalculateMarker = entry => {
+				const union = entry.calcMarkerUnion;
+				const marker = union && union.marker;
+				if (b_line_series) {
+					const line = union.lineMarker;
+					if (line) {
+						line.spPr.geometry.Recalculate(line_marker_width, 1);
+						limitLineMarkerPen(line.pen);
+						line.penWidth = line.pen && AscFormat.isRealNumber(line.pen.w) ? line.pen.w / 36000 : 0;
+					}
+					if (marker) {
+						let width = marker_size;
+						if (entry.series) {
+							const type = entry.series.getObjectType();
+							if (type !== AscDFH.historyitem_type_LineSeries && type !== AscDFH.historyitem_type_ScatterSer &&
+								type !== AscDFH.historyitem_type_RadarSeries) {
+								width = line_marker_width;
+							}
+						}
+						marker.spPr.geometry.Recalculate(width, marker_size);
+						marker.extX = width;
+						marker.extY = marker_size;
+					}
+				} else if (marker && marker.spPr && marker.spPr.geometry) {
+					marker.spPr.geometry.Recalculate(marker_size, marker_size);
+				}
+			};
+			const getEntryForLayout = (index, width) => {
+				if (!calc_entryes[index].txBody) {
+					calc_entryes[index] = createPointLegendEntry(calc_entryes[index], width);
+					recalculateMarker(calc_entryes[index]);
+				}
+				return calc_entryes[index];
+			};
 			this.chart.legend.chart = this;
 			var b_scatter_no_line = false;
 			/*(this.chart.plotArea.charts[0].getObjectType() === AscDFH.historyitem_type_ScatterChart &&
@@ -7861,9 +7925,7 @@ function(window, undefined) {
 					 calc_entry.lastStyleObject = calc_entryes[0].lastStyleObject;
 					 }*/
 					calc_entryes.push(calc_entry);
-					cur_width = calc_entry.txBody.getRectWidth(2000);
-					if(cur_width > max_width)
-						max_width = cur_width;
+					calc_entry.txBody.getRectWidth(2000);
 
 					cur_font_size = calc_entry.txBody.content.Content[0].CompiledPr.Pr.TextPr.FontSize;
 					if(cur_font_size > max_font_size)
@@ -7949,135 +8011,115 @@ function(window, undefined) {
 					var oNumLit = ser.getNumLit();
 					var nEndIndex = pts.length;
 					if (oNumLit) {
-						nEndIndex = oNumLit.ptCount;
+						nEndIndex = oNumLit.getPtCount();
+					}
+					var getNumericPoint = oNumLit ? AscFormat.createPointLookup(pts) : null;
+					var getCategoryPoint = oLitForLegend ? AscFormat.createPointLookup(oLitForLegend.pts) : null;
+					let fills;
+					let maxCycle;
+					const getPointLegendFill = index => {
+						if (!fills) {
+							fills = AscFormat.CHART_STYLE_MANAGER.getStyleByIndex(this.style).fill2;
+							maxCycle = parseInt((nEndIndex - 1) / fills.length);
+						}
+						return getFillFromBase(fills, maxCycle, index);
+					};
+					const seriesType = ser.getObjectType();
+					const is3D = AscFormat.CChartsDrawer.prototype._isSwitchCurrent3DChart(this);
+					const usesLineMarkers = (seriesType === AscDFH.historyitem_type_LineSeries && !is3D) ||
+						seriesType === AscDFH.historyitem_type_ScatterSer || seriesType === AscDFH.historyitem_type_RadarSeries;
+					createPointLegendEntry = (pointEntry, width) => {
+						const entry = pointEntry.styledEntry || new AscFormat.CalcLegendEntry(legend, this, pointEntry.idx);
+						if (!entry.txBody) {
+							entry.txBody = AscFormat.CreateTextBodyFromString(pointEntry.label, this.getDrawingDocument(), entry);
+							entry.txBody.getMaxContentWidth(width, true);
+						}
+						const markers = new AscFormat.CUnionMarker();
+						entry.calcMarkerUnion = markers;
+						const point = pointEntry.point;
+						if (usesLineMarkers) {
+							if (point && point.compiledMarker) {
+								markers.marker = AscFormat.CreateMarkerGeometryByType(point.compiledMarker.symbol);
+								markers.marker.brush = point.compiledMarker.pen.Fill;
+								markers.marker.pen = point.compiledMarker.pen;
+							}
+							if (point && point.pen) {
+								markers.lineMarker = AscFormat.CreateMarkerGeometryByType(AscFormat.SYMBOL_DASH);
+								markers.lineMarker.pen = point.pen;
+							}
+						} else {
+							markers.marker = AscFormat.CreateMarkerGeometryByType(AscFormat.SYMBOL_SQUARE);
+							markers.marker.pen = point ? point.pen : null;
+							markers.marker.brush = point ? point.brush : getPointLegendFill(pointEntry.idx);
+						}
+						if (markers.marker) {
+							markers.marker.pen && markers.marker.pen.calculate(parents.theme, parents.slide, parents.layout, parents.master, RGBA, this.clrMapOvr);
+							markers.marker.brush && markers.marker.brush.calculate(parents.theme, parents.slide, parents.layout, parents.master, RGBA, this.clrMapOvr);
+						}
+						if (markers.lineMarker && markers.lineMarker.pen) {
+							markers.lineMarker.pen.calculate(parents.theme, parents.slide, parents.layout, parents.master, RGBA, this.clrMapOvr);
+						}
+						return entry;
+					};
+					const overrides = new Map();
+					for (const override of legend.legendEntryes) {
+						if (!overrides.has(override.idx)) {
+							overrides.set(override.idx, override);
+						}
 					}
 					for (i = 0; i < nEndIndex; ++i) {
-						entry = legend.findLegendEntryByIndex(i);
+						entry = overrides.get(i);
 						if (entry && entry.bDelete)
 							continue;
 						if (oNumLit) {
-							pt = oNumLit.getPtByIndex(i);
+							pt = getNumericPoint(i);
 						} else {
 							pt = pts[i];
 						}
-						var str_pt = oLitForLegend ? oLitForLegend.getPtByIndex(i) : null;
+						var str_pt = getCategoryPoint ? getCategoryPoint(i) : null;
+						let label = pt ? (pt.idx + 1) + "" : "";
 						if (str_pt) {
-							var sPt;
 							if (typeof str_pt.formatCode === "string" && str_pt.formatCode.length > 0) {
 								oPtFormat = oNumFormatCache.get(str_pt.formatCode);
 								if (oPtFormat) {
-									sPt = oPtFormat.formatToChart(str_pt.val);
+									label = oPtFormat.formatToChart(str_pt.val);
 								} else {
-									sPt = str_pt.val + "";
+									label = str_pt.val + "";
 								}
 							} else if (oLitFormat) {
-								sPt = oLitFormat.formatToChart(str_pt.val);
+								label = oLitFormat.formatToChart(str_pt.val);
 							} else {
-								sPt = str_pt.val + "";
-							}
-							arr_str_labels.push(sPt);
-						} else {
-							arr_str_labels.push((pt ? (pt.idx + 1) : "") + "");
-						}
-
-						calc_entry = new AscFormat.CalcLegendEntry(legend, this, i);
-						calc_entry.txBody = AscFormat.CreateTextBodyFromString(arr_str_labels[arr_str_labels.length - 1], this.getDrawingDocument(), calc_entry);
-
-						//if(entry)
-						//    calc_entry.txPr = entry.txPr;
-						//if(calc_entryes[0])
-						//{
-						//    calc_entry.lastStyleObject = calc_entryes[0].lastStyleObject;
-						//}
-						calc_entryes.push(calc_entry);
-
-						cur_width = calc_entry.txBody.getRectWidth(2000);
-						if (cur_width > max_width)
-							max_width = cur_width;
-
-						cur_font_size = calc_entry.txBody.content.Content[0].CompiledPr.Pr.TextPr.FontSize;
-						if (cur_font_size > max_font_size)
-							max_font_size = cur_font_size;
-
-						calc_entry.calcMarkerUnion = new AscFormat.CUnionMarker();
-						union_marker = calc_entry.calcMarkerUnion;
-						if (ser.getObjectType() === AscDFH.historyitem_type_LineSeries && !AscFormat.CChartsDrawer.prototype._isSwitchCurrent3DChart(this) ||
-							ser.getObjectType() === AscDFH.historyitem_type_ScatterSer ||
-							ser.getObjectType() === AscDFH.historyitem_type_RadarSeries) {
-							if (pt) {
-								if (pt.compiledMarker) {
-									union_marker.marker = AscFormat.CreateMarkerGeometryByType(pt.compiledMarker.symbol);
-									union_marker.marker.brush = pt.compiledMarker.pen.Fill;
-									union_marker.marker.pen = pt.compiledMarker.pen;
-								}
-								if (pt.pen) {
-									union_marker.lineMarker = AscFormat.CreateMarkerGeometryByType(AscFormat.SYMBOL_DASH);
-									union_marker.lineMarker.pen = pt.pen;
-								}
-							}
-							if (!b_scatter_no_line && !AscFormat.CChartsDrawer.prototype._isSwitchCurrent3DChart(this))
-								b_line_series = true;
-						} else {
-							b_no_line_series = false;
-							union_marker.marker = AscFormat.CreateMarkerGeometryByType(AscFormat.SYMBOL_SQUARE);
-							if (pt) {
-								union_marker.marker.pen = pt.pen;
-								union_marker.marker.brush = pt.brush;
-							} else {
-								var style = AscFormat.CHART_STYLE_MANAGER.getStyleByIndex(this.style);
-								var base_fills = AscFormat.getArrayFillsFromBase(style.fill2, nEndIndex);
-								union_marker.marker.brush = base_fills[i];
+								label = str_pt.val + "";
 							}
 						}
-						if (union_marker.marker) {
-							union_marker.marker.pen && union_marker.marker.pen.calculate(parents.theme, parents.slide, parents.layout, parents.master, RGBA, this.clrMapOvr);
-							union_marker.marker.brush && union_marker.marker.brush.calculate(parents.theme, parents.slide, parents.layout, parents.master, RGBA, this.clrMapOvr);
+						// Measure labels before clipping, then create the visible text and markers.
+						const pointEntry = {idx: i, point: pt, label: label};
+						if (entry && entry.txPr) {
+							const styledEntry = new AscFormat.CalcLegendEntry(legend, this, i);
+							styledEntry.txBody = AscFormat.CreateTextBodyFromString(label, this.getDrawingDocument(), styledEntry);
+							styledEntry.txBody.getRectWidth(2000);
+							max_font_size = Math.max(max_font_size, styledEntry.txBody.content.Content[0].CompiledPr.Pr.TextPr.FontSize);
+							pointEntry.styledEntry = styledEntry;
+						} else if (!legendTextTemplate) {
+							const template = new AscFormat.CalcLegendEntry(legend, this, i);
+							legendTextTemplate = AscFormat.CreateTextBodyFromString("", this.getDrawingDocument(), template);
+							legendTextTemplate.getRectWidth(2000);
+							max_font_size = Math.max(max_font_size, legendTextTemplate.content.Content[0].CompiledPr.Pr.TextPr.FontSize);
 						}
-						union_marker.lineMarker && union_marker.lineMarker.pen && union_marker.lineMarker.pen.calculate(parents.theme, parents.slide, parents.layout, parents.master, RGBA, this.clrMapOvr);
+						calc_entryes.push(pointEntry);
 					}
+					b_line_series = usesLineMarkers && !b_scatter_no_line && !is3D && calc_entryes.length > 0;
 				}
 			}
-			var marker_size;
-			var distance_to_text;
-			var line_marker_width;
-			if (b_line_series) {
-				marker_size = 2.5;
-				line_marker_width = 7.7;//For now
-				for (i = 0; i < calc_entryes.length; ++i) {
-					calc_entry = calc_entryes[i];
-					if (calc_entry.calcMarkerUnion.lineMarker) {
-						calc_entry.calcMarkerUnion.lineMarker.spPr.geometry.Recalculate(line_marker_width, 1);
-						/*Excel doesn't allow legend marker line thickness to exceed a certain value. We assume this thickness equals 133000emu*/
-						if (calc_entry.calcMarkerUnion.lineMarker.pen
-							&& AscFormat.isRealNumber(calc_entry.calcMarkerUnion.lineMarker.pen.w) && calc_entry.calcMarkerUnion.lineMarker.pen.w > 133000) {
-							calc_entry.calcMarkerUnion.lineMarker.pen.w = 133000;
-						}
-						calc_entry.calcMarkerUnion.lineMarker.penWidth = calc_entry.calcMarkerUnion.lineMarker.pen && AscFormat.isRealNumber(calc_entry.calcMarkerUnion.lineMarker.pen.w) ? calc_entry.calcMarkerUnion.lineMarker.pen.w / 36000 : 0;
-					}
-					if (calc_entryes[i].calcMarkerUnion.marker) {
-						var marker_width = marker_size;
-						if (calc_entryes[i].series) {
-							if (calc_entryes[i].series.getObjectType() !== AscDFH.historyitem_type_LineSeries &&
-								calc_entryes[i].series.getObjectType() !== AscDFH.historyitem_type_ScatterSer &&
-								calc_entryes[i].series.getObjectType() !== AscDFH.historyitem_type_RadarSeries) {
-								marker_width = line_marker_width;
-							}
-						}
-						calc_entryes[i].calcMarkerUnion.marker.spPr.geometry.Recalculate(marker_width, marker_size);
-						calc_entryes[i].calcMarkerUnion.marker.extX = marker_width;
-						calc_entryes[i].calcMarkerUnion.marker.extY = marker_size;
-					}
+			const marker_size = b_line_series ? 2.5 : 0.2 * max_font_size;
+			const line_marker_width = 7.7;
+			const distance_to_text = b_line_series ? 0.5 : marker_size * 0.7;
+			for (const entry of calc_entryes) {
+				if (entry.txBody) {
+					recalculateMarker(entry);
+				} else if (b_line_series && entry.point) {
+					limitLineMarkerPen(entry.point.pen);
 				}
-				distance_to_text = 0.5;
-			} else {
-				marker_size = 0.2 * max_font_size;
-				for (i = 0; i < calc_entryes.length; ++i) {
-					if (!calc_entryes[i].calcMarkerUnion || !calc_entryes[i].calcMarkerUnion.marker || !calc_entryes[i].calcMarkerUnion.marker.spPr || !calc_entryes[i].calcMarkerUnion.marker.spPr.geometry) {
-						continue;
-					}
-					calc_entryes[i].calcMarkerUnion.marker.spPr.geometry.Recalculate(marker_size, marker_size);
-				}
-				distance_to_text = marker_size * 0.7;
 			}
 			var left_inset = marker_size + 3 * distance_to_text;
 
@@ -8135,166 +8177,89 @@ function(window, undefined) {
 					max_legend_height = sizes.h;
 					if (b_line_series) {
 						left_inset = line_marker_width + 3 * distance_to_text;
-						var content_width = max_legend_width - left_inset;
-						if (content_width <= 0)
-							content_width = 0.01;
-						var cur_content_width, max_content_width = 0;
-						var arr_heights = [];
-						var arr_heights2 = [];
-						for (i = 0; i < calc_entryes.length; ++i) {
-							calc_entry = calc_entryes[i];
-							cur_content_width = calc_entry.txBody.getMaxContentWidth(content_width, true);
-							if (cur_content_width > max_content_width)
-								max_content_width = cur_content_width;
-							arr_heights.push(calc_entry.txBody.getSummaryHeight());
-							arr_heights2.push(calc_entry.txBody.getSummaryHeight3());
-						}
-						if (max_content_width < max_legend_width - left_inset) {
-							legend_width = max_content_width + left_inset;
-						} else {
-							legend_width = max_legend_width;
-						}
+					}
+					var content_width = max_legend_width - left_inset;
+					if (content_width <= 0)
+						content_width = 0.01;
+					var cur_content_width, max_content_width = 0;
+					var maxEntryHeight = 0;
+					var maxEntryHeightWithSpacing = 0;
+					for (i = 0; i < calc_entryes.length; ++i) {
+						const metrics = measureEntryText(calc_entryes[i], content_width);
+						cur_content_width = metrics.width;
+						if (cur_content_width > max_content_width)
+							max_content_width = cur_content_width;
+						maxEntryHeight = Math.max(maxEntryHeight, metrics.height);
+						maxEntryHeightWithSpacing = Math.max(maxEntryHeightWithSpacing, metrics.heightWithSpacing);
+					}
 
-						var max_entry_height2 = Math.max(0, Math.max.apply(Math, arr_heights));
-						for (i = 0; i < arr_heights.length; ++i)
-							arr_heights[i] = max_entry_height2;
-						var max_entry_height2 = Math.max(0, Math.max.apply(Math, arr_heights2));
-						for (i = 0; i < arr_heights2.length; ++i)
-							arr_heights2[i] = max_entry_height2;
 
-						var height_summ = 0;
-						var height_summ2 = 0;
-						for (i = 0; i < arr_heights2.length; ++i) {
-							height_summ += arr_heights2[i];
-							height_summ2 += arr_heights[i];
-							if (height_summ > max_legend_height) {
-								cut_index = i;
-								break;
-							}
+					if (max_content_width < max_legend_width - left_inset) {
+						legend_width = max_content_width + left_inset;
+					} else {
+						legend_width = max_legend_width;
+					}
+					var height_summ = 0;
+					var height_summ2 = 0;
+					for (i = 0; i < calc_entryes.length; ++i) {
+						height_summ += maxEntryHeightWithSpacing;
+						height_summ2 += maxEntryHeight;
+						if (height_summ > max_legend_height) {
+							cut_index = i;
+							break;
 						}
-						if (AscFormat.isRealNumber(cut_index)) {
-							if (cut_index > 0) {
-								legend_height = height_summ2 - arr_heights[cut_index];
-							} else {
-								legend_height = max_legend_height;
-							}
+					}
+
+
+					if (AscFormat.isRealNumber(cut_index)) {
+						if (cut_index > 0) {
+							legend_height = height_summ2 - maxEntryHeight;
 						} else {
-							cut_index = arr_heights.length;
-							legend_height = height_summ2;
+							legend_height = max_legend_height;
 						}
-						legend.x = 0;
-						legend.y = 0;
-						legend.extX = legend_width;
-						legend.extY = legend_height;
-						var summ_h = 0;
+					} else {
+						cut_index = calc_entryes.length;
+						legend_height = height_summ2;
+					}
+					legend.x = 0;
+					legend.y = 0;
+					legend.extX = legend_width;
+					legend.extY = legend_height;
+					var summ_h = 0;
+
+
+					var b_reverse_order = false;
+					var chart_object, cat_ax, start_index, end_index;
+					if (this.chart && this.chart.plotArea && this.chart.plotArea.charts[0]) {
+						chart_object = this.chart.plotArea.charts[0];
+						if (chart_object && chart_object.getAxisByTypes) {
+							var axis_by_types = chart_object.getAxisByTypes();
+							cat_ax = axis_by_types.catAx[0];
+						}
+					}
+					if (!b_line_series && chart_object && chart_object.getObjectType() === AscDFH.historyitem_type_BarChart && chart_object.barDir === AscFormat.BAR_DIR_BAR &&
+						(!cat_ax || !cat_ax.isReversed())) {
+						b_reverse_order = true;
+					}
+
+
+					if (!b_reverse_order) {
 						calc_entryes.splice(cut_index, calc_entryes.length - cut_index);
 						for (i = 0; i < cut_index && i < calc_entryes.length; ++i) {
-							calc_entry = calc_entryes[i];
+							calc_entry = getEntryForLayout(i, content_width);
 							this.layoutLegendEntry(calc_entry, distance_to_text, summ_h, distance_to_text);
-							summ_h += arr_heights[i];
+							summ_h += maxEntryHeight;
 						}
-						legend.setPosition(0, 0);
 					} else {
-						var content_width = max_legend_width - left_inset;
-						if (content_width <= 0)
-							content_width = 0.01;
-						var cur_content_width, max_content_width = 0;
-						var arr_heights = [];
-						var arr_heights2 = [];
-						for (i = 0; i < calc_entryes.length; ++i) {
-							calc_entry = calc_entryes[i];
-							cur_content_width = calc_entry.txBody.getMaxContentWidth(content_width, true);
-							if (cur_content_width > max_content_width)
-								max_content_width = cur_content_width;
-							arr_heights.push(calc_entry.txBody.getSummaryHeight());
-							arr_heights2.push(calc_entry.txBody.getSummaryHeight3());
+						calc_entryes.splice(0, calc_entryes.length - cut_index);
+						for (i = calc_entryes.length - 1; i > -1; --i) {
+							calc_entry = getEntryForLayout(i, content_width);
+							this.layoutLegendEntry(calc_entry, distance_to_text, summ_h, distance_to_text);
+							summ_h += maxEntryHeight;
 						}
-
-
-						var chart_object;
-						if (this.chart && this.chart.plotArea && this.chart.plotArea.charts[0]) {
-							chart_object = this.chart.plotArea.charts[0];
-						}
-						var b_reverse_order = false;
-						if (chart_object && chart_object.getObjectType() === AscDFH.historyitem_type_BarChart && chart_object.barDir === AscFormat.BAR_DIR_BAR &&
-							(!cat_ax || !cat_ax.isReversed())
-							|| chart_object && chart_object.getObjectType() === AscDFH.historyitem_type_SurfaceChart) {
-							b_reverse_order = true;
-						}
-
-						var max_entry_height2 = Math.max(0, Math.max.apply(Math, arr_heights));
-						for (i = 0; i < arr_heights.length; ++i)
-							arr_heights[i] = max_entry_height2;
-						var max_entry_height2 = Math.max(0, Math.max.apply(Math, arr_heights2));
-						for (i = 0; i < arr_heights2.length; ++i)
-							arr_heights2[i] = max_entry_height2;
-						if (max_content_width < max_legend_width - left_inset) {
-							legend_width = max_content_width + left_inset;
-						} else {
-							legend_width = max_legend_width;
-						}
-						var height_summ = 0;
-						var height_summ2 = 0;
-						for (i = 0; i < arr_heights.length; ++i) {
-							height_summ += arr_heights2[i];
-							height_summ2 += arr_heights[i];
-							if (height_summ > max_legend_height) {
-								cut_index = i;
-								break;
-							}
-						}
-
-
-						if (AscFormat.isRealNumber(cut_index)) {
-							if (cut_index > 0) {
-								legend_height = height_summ2 - arr_heights[cut_index];
-							} else {
-								legend_height = max_legend_height;
-							}
-						} else {
-							cut_index = arr_heights.length;
-							legend_height = height_summ2;
-						}
-						legend.x = 0;
-						legend.y = 0;
-						legend.extX = legend_width;
-						legend.extY = legend_height;
-						var summ_h = 0;
-
-
-						var b_reverse_order = false;
-						var chart_object, cat_ax, start_index, end_index;
-						if (this.chart && this.chart.plotArea && this.chart.plotArea.charts[0]) {
-							chart_object = this.chart.plotArea.charts[0];
-							if (chart_object && chart_object.getAxisByTypes) {
-								var axis_by_types = chart_object.getAxisByTypes();
-								cat_ax = axis_by_types.catAx[0];
-							}
-						}
-						if (chart_object && chart_object.getObjectType() === AscDFH.historyitem_type_BarChart && chart_object.barDir === AscFormat.BAR_DIR_BAR &&
-							(!cat_ax || !cat_ax.isReversed())) {
-							b_reverse_order = true;
-						}
-
-
-						if (!b_reverse_order) {
-							calc_entryes.splice(cut_index, calc_entryes.length - cut_index);
-							for (i = 0; i < cut_index && i < calc_entryes.length; ++i) {
-								calc_entry = calc_entryes[i];
-								this.layoutLegendEntry(calc_entry, distance_to_text, summ_h, distance_to_text);
-								summ_h += arr_heights[i];
-							}
-						} else {
-							calc_entryes.splice(0, calc_entryes.length - cut_index);
-							for (i = calc_entryes.length - 1; i > -1; --i) {
-								calc_entry = calc_entryes[i];
-								this.layoutLegendEntry(calc_entry, distance_to_text, summ_h, distance_to_text);
-								summ_h += arr_heights[i];
-							}
-						}
-
-						legend.setPosition(0, 0);
 					}
+
+					legend.setPosition(0, 0);
 				} else {
 					/*for now we'll do it this way: max width is 0.9 of chart width,
                      without title max legend height is 0.6 of chart height,
@@ -8329,16 +8294,17 @@ function(window, undefined) {
 					var fDistanceBetweenLabels;
 					var fVertDistanceBetweenLabels;
 					var oLineMarker, fPenWidth, oMarker;
+					var fTextWidth = 20000;
 					for (i = 0; i < calc_entryes.length; ++i) {
-						oCurEntry = calc_entryes[i];
-						var fWidth = oCurEntry.txBody.getMaxContentWidth(20000, true);
+						const metrics = measureEntryText(calc_entryes[i], fTextWidth);
+						var fWidth = metrics.width;
 						aWidths.push(fWidth);
 						fCurEntryWidth = distance_to_text + fMarkerWidth + distance_to_text + fWidth;
 						if (fMaxEntryWidth < fCurEntryWidth) {
 							fMaxEntryWidth = fCurEntryWidth;
 						}
-						fCurEntryHeight = oCurEntry.txBody.getSummaryHeight();
-						fCurEntryHeight2 = oCurEntry.txBody.getSummaryHeight3();
+						fCurEntryHeight = metrics.height;
+						fCurEntryHeight2 = metrics.heightWithSpacing;
 						aHeights.push(fCurEntryHeight);
 						aHeights2.push(fCurEntryHeight2);
 						if (fMaxEntryHeight < fCurEntryHeight2) {
@@ -8360,7 +8326,7 @@ function(window, undefined) {
 						legend.extY = fLegendHeight;
 						for (i = 0; i < calc_entryes.length; ++i) {
 							fCurPosX += fDistanceBetweenLabels;
-							oCurEntry = calc_entryes[i];
+							oCurEntry = getEntryForLayout(i, fTextWidth);
 							this.layoutLegendEntry(oCurEntry, fCurPosX + distance_to_text, Math.max(0, fLegendHeight / 2.0 - aHeights[i] / 2.0), distance_to_text);
 							fCurPosX += distance_to_text + fMarkerWidth + distance_to_text + aWidths[i];
 						}
@@ -8368,21 +8334,21 @@ function(window, undefined) {
 						legend.setPosition(0, 0);
 					} else {
 						if (fMaxLegendWidth < fMaxEntryWidth) {
-							var fTextWidth = Math.max(1.0, fMaxLegendWidth - distance_to_text - fMarkerWidth - distance_to_text);
+							fTextWidth = Math.max(1.0, fMaxLegendWidth - distance_to_text - fMarkerWidth - distance_to_text);
 							fMaxEntryWidth = 0.0;
 							fMaxEntryHeight = 0.0;
 							aWidths.length = 0;
 							aHeights.length = 0;
 							for (i = 0; i < calc_entryes.length; ++i) {
-								oCurEntry = calc_entryes[i];
-								var fWidth = oCurEntry.txBody.getMaxContentWidth(fTextWidth, true);
+								const metrics = measureEntryText(calc_entryes[i], fTextWidth);
+								var fWidth = metrics.width;
 								aWidths.push(fWidth);
 								fCurEntryWidth = distance_to_text + fMarkerWidth + distance_to_text + fWidth;
 								if (fMaxEntryWidth < fCurEntryWidth) {
 									fMaxEntryWidth = fCurEntryWidth;
 								}
-								fCurEntryHeight = oCurEntry.txBody.getSummaryHeight();
-								fCurEntryHeight2 = oCurEntry.txBody.getSummaryHeight3();
+								fCurEntryHeight = metrics.height;
+								fCurEntryHeight2 = metrics.heightWithSpacing;
 								aHeights.push(fCurEntryHeight);
 								aHeights2.push(fCurEntryHeight2);
 								if (fMaxEntryHeight < fCurEntryHeight2) {
@@ -8419,7 +8385,7 @@ function(window, undefined) {
 							fCurPosX = fDistanceBetweenLabels / 2.0;
 							for (j = 0; j < nColsCount && (i * nColsCount + j) < calc_entryes.length; ++j) {
 								var nEntryIndex = i * nColsCount + j;
-								oCurEntry = calc_entryes[nEntryIndex];
+								oCurEntry = getEntryForLayout(nEntryIndex, fTextWidth);
 								this.layoutLegendEntry(oCurEntry, fCurPosX + distance_to_text, Math.max(0, fCurPosY + Math.max.apply(Math, aHeights) / 2.0 - aHeights[nEntryIndex] / 2.0), distance_to_text);
 								fCurPosX += (fMaxEntryWidth + fDistanceBetweenLabels);
 							}
@@ -12375,18 +12341,16 @@ function(window, undefined) {
 		var ret = [];
 		var nMaxCycleIdx = parseInt((needFillsCount - 1) / arrBaseFills.length);
 		for (var i = 0; i < needFillsCount; ++i) {
-			var nCycleIdx = (i / arrBaseFills.length) >> 0;
-			var fShadeTint = (nCycleIdx + 1) / (nMaxCycleIdx + 2) * 1.4 - 0.7;
-
-			if (fShadeTint < 0) {
-				fShadeTint = -(1 + fShadeTint);
-			} else {
-				fShadeTint = (1 - fShadeTint);
-			}
-			var color = CreateUniFillSolidFillWidthTintOrShade(arrBaseFills[i % arrBaseFills.length], fShadeTint);
-			ret.push(color);
+			ret.push(getFillFromBase(arrBaseFills, nMaxCycleIdx, i));
 		}
 		return ret;
+	}
+
+	function getFillFromBase(arrBaseFills, maxCycleIndex, index) {
+		const cycleIndex = (index / arrBaseFills.length) >> 0;
+		const shadeTint = (cycleIndex + 1) / (maxCycleIndex + 2) * 1.4 - 0.7;
+		const modifier = shadeTint < 0 ? -(1 + shadeTint) : 1 - shadeTint;
+		return CreateUniFillSolidFillWidthTintOrShade(arrBaseFills[index % arrBaseFills.length], modifier);
 	}
 
 	function GetTypeMarkerByIndex(index) {

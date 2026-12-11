@@ -11730,64 +11730,26 @@
 		return null;
 	}
 
-	function getAscColorScheme(_scheme, theme)
+	const SCHEME_PALETTE_ORDER = ["dk1", "lt1", "dk2", "lt2", "accent1", "accent2",
+		"accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"];
+
+	function getAscColorScheme(scheme, theme)
 	{
+		const palette = new AscCommon.CAscColorScheme();
+		palette.scheme = scheme;
+		palette.name = scheme.name;
 
-		// theme colors
-		var elem, _c;
-		var _rgba = {R: 0, G: 0, B: 0, A: 255};
-		elem = new AscCommon.CAscColorScheme();
-		elem.scheme = _scheme;
-		elem.name = _scheme.name;
-
-		_scheme.colors[8].Calculate(theme, null, null, null, _rgba);
-		_c = _scheme.colors[8].RGBA;
-		elem.putColor(new AscCommon.CColor(_c.R, _c.G, _c.B));
-
-		_scheme.colors[12].Calculate(theme, null, null, null, _rgba);
-		_c = _scheme.colors[12].RGBA;
-		elem.putColor(new AscCommon.CColor(_c.R, _c.G, _c.B));
-
-		_scheme.colors[9].Calculate(theme, null, null, null, _rgba);
-		_c = _scheme.colors[9].RGBA;
-		elem.putColor(new AscCommon.CColor(_c.R, _c.G, _c.B));
-
-		_scheme.colors[13].Calculate(theme, null, null, null, _rgba);
-		_c = _scheme.colors[13].RGBA;
-		elem.putColor(new AscCommon.CColor(_c.R, _c.G, _c.B));
-
-		_scheme.colors[0].Calculate(theme, null, null, null, _rgba);
-		_c = _scheme.colors[0].RGBA;
-		elem.putColor(new AscCommon.CColor(_c.R, _c.G, _c.B));
-
-		_scheme.colors[1].Calculate(theme, null, null, null, _rgba);
-		_c = _scheme.colors[1].RGBA;
-		elem.putColor(new AscCommon.CColor(_c.R, _c.G, _c.B));
-
-		_scheme.colors[2].Calculate(theme, null, null, null, _rgba);
-		_c = _scheme.colors[2].RGBA;
-		elem.putColor(new AscCommon.CColor(_c.R, _c.G, _c.B));
-
-		_scheme.colors[3].Calculate(theme, null, null, null, _rgba);
-		_c = _scheme.colors[3].RGBA;
-		elem.putColor(new AscCommon.CColor(_c.R, _c.G, _c.B));
-
-		_scheme.colors[4].Calculate(theme, null, null, null, _rgba);
-		_c = _scheme.colors[4].RGBA;
-		elem.putColor(new AscCommon.CColor(_c.R, _c.G, _c.B));
-
-		_scheme.colors[5].Calculate(theme, null, null, null, _rgba);
-		_c = _scheme.colors[5].RGBA;
-		elem.putColor(new AscCommon.CColor(_c.R, _c.G, _c.B));
-
-		_scheme.colors[11].Calculate(theme, null, null, null, _rgba);
-		_c = _scheme.colors[11].RGBA;
-		elem.putColor(new AscCommon.CColor(_c.R, _c.G, _c.B));
-
-		_scheme.colors[10].Calculate(theme, null, null, null, _rgba);
-		_c = _scheme.colors[10].RGBA;
-		elem.putColor(new AscCommon.CColor(_c.R, _c.G, _c.B));
-		return elem;
+		const rgba = {R: 0, G: 0, B: 0, A: 255};
+		for (const name of SCHEME_PALETTE_ORDER) {
+			const color = scheme.colors[AscFormat.CLR_IDX_MAP[name]];
+			if (color && color.color) {
+				color.Calculate(theme, null, null, null, rgba);
+				palette.putColor(new AscCommon.CColor(color.RGBA.R, color.RGBA.G, color.RGBA.B));
+			} else {
+				palette.putColor(new AscCommon.CColor(0, 0, 0));
+			}
+		}
+		return palette;
 	}
 
 	function getIndexColorSchemeInArray(result, asc_color_scheme) {

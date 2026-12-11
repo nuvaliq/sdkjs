@@ -12510,6 +12510,16 @@
         if(AscFormat.isRealNumber(this.ptCount)) {
             return this.ptCount;
         }
+        if(this.ptCount == null) {
+            var count = this.pts.length;
+            for(var i = 0; i < this.pts.length; ++i) {
+                var index = this.pts[i].idx;
+                if(AscFormat.isRealNumber(index) && index >= 0 && Math.floor(index) === index) {
+                    count = Math.max(count, index + 1);
+                }
+            }
+            return Math.min(count, AscCommon.gc_nMaxRow);
+        }
         return this.pts.length;
     };
     CNumLit.prototype.setFormatCode = function(pr) {

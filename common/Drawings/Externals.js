@@ -46,6 +46,26 @@
 
     var isLoadFontsSync = (window["NATIVE_EDITOR_ENJINE"] === true);
 
+    AscFonts.ReportUnusableTextFont = function(fontName)
+    {
+        const message = "Cannot shape text with font " + fontName + ": blocked";
+        const editor = window["Asc"] && window["Asc"]["editor"];
+        if (editor)
+        {
+            const generation = editor.documentLoadGeneration || 0;
+            if (editor["fontFaceErrorGeneration"] !== generation)
+            {
+                editor["fontFaceErrorGeneration"] = generation;
+                AscCommon.sendClientLog("error", message, editor);
+                editor.sendEvent("asc_onError", Asc.c_oAscError.ID.LoadingFontError, Asc.c_oAscError.Level.Critical);
+            }
+        }
+
+        const error = new Error(message);
+        error["fontLoadErrorReported"] = !!editor;
+        throw error;
+    };
+
     function CFontFileLoader(id)
     {
         this.LoadingCounter = 0;
@@ -389,6 +409,27 @@
                 (0 !== (style & FontStyle.FontStyleItalic)) ? true : false,
                 info.needB, info.needI,
                 isNoSetupToManager);
+
+            if (!pFontFile && fontfile.stream_index >= 0 && isNoSetupToManager !== true)
+            {
+                const canContinue = !!fontManager.m_pFont;
+                const message = "Cannot open font " + this.Name + " (file " + fontfile.Id + ", face " + info.faceIndex + ")";
+                const editor = window["Asc"] && window["Asc"]["editor"];
+                if (editor)
+                {
+                    const generation = editor.documentLoadGeneration || 0;
+                    if (!fontfile.reportedFaceErrors || fontfile.reportedFaceErrors.generation !== generation)
+                        fontfile.reportedFaceErrors = {generation: generation, continued: new Set(), noFont: new Set()};
+                    const reports = fontfile.reportedFaceErrors;
+                    const faces = canContinue ? reports.continued : reports.noFont;
+                    if (!faces.has(info.faceIndex))
+                    {
+                        faces.add(info.faceIndex);
+                        AscCommon.sendClientLog("error", message + (canContinue ? ": continued" : ": no active font"), editor);
+                    }
+                }
+                return null;
+            }
 
             if (!pFontFile && -1 === fontfile.stream_index && true === AscFonts.IsLoadFontOnCheckSymbols && true != AscFonts.IsLoadFontOnCheckSymbolsWait)
             {

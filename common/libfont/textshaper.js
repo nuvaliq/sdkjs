@@ -193,6 +193,9 @@
 			}
 		}
 
+		if (!nFontId || !nFontId.m_pFaceInfo)
+			AscFonts.ReportUnusableTextFont(this.GetFontInfo(nFontSlot).Name);
+
 		if (this.FontId !== nFontId
 			&& -1 !== this.FontId
 			&& this.FontSubst

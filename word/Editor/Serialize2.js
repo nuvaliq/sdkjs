@@ -539,6 +539,7 @@ var c_oSerRunType = {
 	linebreakClearAll: 32,
 	linebreakClearLeft: 33,
 	linebreakClearRight: 34,
+	noteRefText: 35,
 	pptxDrawingAlternative: 0x99
 };
 var c_oSerImageType = {
@@ -6092,6 +6093,13 @@ function BinaryDocumentTableWriter(memory, doc, oMapCommentId, oNumIdMap, copyPa
 				case para_FootnoteRef:
 					oThis.memory.WriteByte(c_oSerRunType.footnoteRef);
 					oThis.memory.WriteLong(c_oSerPropLenType.Null);
+					if (this.copyParams && this.copyParams.writeNoteRefText !== false
+						&& typeof item.ClipboardText === 'string') {
+						oThis.bs.WriteItem(c_oSerRunType.noteRefText, function() {
+							oThis.memory.WriteByte(0);
+							oThis.memory.WriteString2(item.ClipboardText);
+						});
+					}
 					break;
 				case para_FootnoteReference:
 					oThis.bs.WriteItem(c_oSerRunType.footnoteReference, function() {
@@ -6101,6 +6109,13 @@ function BinaryDocumentTableWriter(memory, doc, oMapCommentId, oNumIdMap, copyPa
 				case para_EndnoteRef:
 					oThis.memory.WriteByte(c_oSerRunType.endnoteRef);
 					oThis.memory.WriteLong(c_oSerPropLenType.Null);
+					if (this.copyParams && this.copyParams.writeNoteRefText !== false
+						&& typeof item.ClipboardText === 'string') {
+						oThis.bs.WriteItem(c_oSerRunType.noteRefText, function() {
+							oThis.memory.WriteByte(1);
+							oThis.memory.WriteString2(item.ClipboardText);
+						});
+					}
 					break;
 				case para_EndnoteReference:
 					oThis.bs.WriteItem(c_oSerRunType.endnoteReference, function() {
@@ -7800,7 +7815,20 @@ function BinaryNotesTableWriter(memory, doc, oNumIdMap, oMapCommentId, copyParam
 		}
 		this.bs.WriteItem(c_oSerNotes.NoteId, function() {oThis.memory.WriteLong(index);});
 		var dtw = new BinaryDocumentTableWriter(this.memory, this.Document, this.oMapCommentId, this.oNumIdMap, this.copyParams, this.saveParams, null);
-		this.bs.WriteItem(c_oSerNotes.NoteContent, function(){dtw.WriteDocumentContent(note);});
+		this.bs.WriteItem(c_oSerNotes.NoteContent, function(){
+			var previous = oThis.copyParams && oThis.copyParams.writeNoteRefText;
+			if (oThis.copyParams)
+				oThis.copyParams.writeNoteRefText = false;
+			try
+			{
+				dtw.WriteDocumentContent(note);
+			}
+			finally
+			{
+				if (oThis.copyParams)
+					oThis.copyParams.writeNoteRefText = previous;
+			}
+		});
 	};
 };
 
@@ -12087,6 +12115,8 @@ function Binary_DocumentTableReader(doc, oReadResult, openParams, stream, curNot
         var oThis = this;
 		let paragraph = run.Paragraph;
         var oNewElem = null;
+		if (type !== c_oSerRunType.noteRefText)
+			this.noteRefMarker = null;
         if (c_oSerRunType.run === type || c_oSerRunType.delText === type)
         {
             var text = this.stream.GetString2LE(length);
@@ -12223,7 +12253,7 @@ function Binary_DocumentTableReader(doc, oReadResult, openParams, stream, curNot
 		}
 		else if (c_oSerRunType.footnoteRef === type)
 		{
-			oNewElem = new AscWord.CRunFootnoteRef(null);
+			oNewElem = new AscWord.CRunFootnoteRef(this.curNote);
 		}
 		else if (c_oSerRunType.footnoteReference === type)
 		{
@@ -12239,7 +12269,29 @@ function Binary_DocumentTableReader(doc, oReadResult, openParams, stream, curNot
 		}
 		else if (c_oSerRunType.endnoteRef === type)
 		{
-			oNewElem = new AscWord.CRunEndnoteRef(null);
+			oNewElem = new AscWord.CRunEndnoteRef(this.curNote);
+		}
+		else if (c_oSerRunType.noteRefText === type)
+		{
+			if (length >= 5)
+			{
+				var noteKind = this.stream.GetUChar();
+				var textLength = this.stream.GetULongLE();
+				if (textLength <= length - 5)
+				{
+					var noteText = this.stream.GetString2LE(textLength);
+					if (this.oReadResult.bCopyPaste && this.noteRefRun === run && this.noteRefMarker
+						&& ((noteKind === 0 && this.noteRefMarker.Type === para_FootnoteRef)
+							|| (noteKind === 1 && this.noteRefMarker.Type === para_EndnoteRef)))
+							this.noteRefMarker.ClipboardText = noteText;
+					this.stream.Skip2(length - 5 - textLength);
+				}
+				else
+					this.stream.Skip2(length - 5);
+			}
+			else
+				this.stream.Skip2(length);
+			this.noteRefMarker = null;
 		}
 		else if (c_oSerRunType.endnoteReference === type)
 		{
@@ -12258,6 +12310,11 @@ function Binary_DocumentTableReader(doc, oReadResult, openParams, stream, curNot
         if (null != oNewElem)
         {
 			run.AddToContentToEnd(oNewElem);
+			if (oNewElem.Type === para_FootnoteRef || oNewElem.Type === para_EndnoteRef)
+			{
+				this.noteRefMarker = oNewElem;
+				this.noteRefRun = run;
+			}
         }
         return res;
     };
@@ -13588,6 +13645,8 @@ function Binary_oMathReader(stream, oReadResult, curNote, openParams)
         var res = c_oSerConstants.ReadOk;
         var oThis = this;
         var oNewElem = null;
+		if (type !== c_oSerRunType.noteRefText)
+			oPos.noteRefMarker = null;
         if (c_oSerRunType.run === type)
         {
             var text = this.stream.GetString2LE(length);
@@ -13682,6 +13741,28 @@ function Binary_oMathReader(stream, oReadResult, curNote, openParams)
 				oNewElem = new AscWord.CRunEndnoteRef(this.curNote);
 			}
 		}
+		else if (c_oSerRunType.noteRefText === type)
+		{
+			if (length >= 5)
+			{
+				var noteKind = this.stream.GetUChar();
+				var textLength = this.stream.GetULongLE();
+				if (textLength <= length - 5)
+				{
+					var noteText = this.stream.GetString2LE(textLength);
+					if (this.oReadResult.bCopyPaste && oPos.noteRefMarker
+						&& ((noteKind === 0 && oPos.noteRefMarker.Type === para_FootnoteRef)
+							|| (noteKind === 1 && oPos.noteRefMarker.Type === para_EndnoteRef)))
+								oPos.noteRefMarker.ClipboardText = noteText;
+					this.stream.Skip2(length - 5 - textLength);
+				}
+				else
+					this.stream.Skip2(length - 5);
+			}
+			else
+				this.stream.Skip2(length);
+			oPos.noteRefMarker = null;
+		}
 		else if (c_oSerRunType.endnoteReference === type)
 		{
 			var ref = {id: null, customMark: null};
@@ -13702,6 +13783,8 @@ function Binary_oMathReader(stream, oReadResult, curNote, openParams)
         {
             oPos.run.Add_ToContent(oPos.pos, oNewElem, false);
             oPos.pos++;
+			if (oNewElem.Type === para_FootnoteRef || oNewElem.Type === para_EndnoteRef)
+				oPos.noteRefMarker = oNewElem;
         }
         return res;
     };
@@ -17715,8 +17798,179 @@ DocReadResult.prototype = {
 		}
 	}
 };
+function IsLegacyNoteMarkerOnlyCopy(sBase64)
+{
+	var match = /^DOCY;v\d+;(\d+);/.exec(sBase64);
+	if (!match)
+		return false;
+
+	var expectedLength = Number(match[1]);
+	if (!Number.isSafeInteger(expectedLength) || expectedLength > (sBase64.length - match[0].length) * 3 / 4)
+		return false;
+	var encodedStart = match[0].length;
+	var bytes = null;
+	var bytesStart = 0;
+	function ensureRange(start, length, readAheadEnd)
+	{
+		var end = start + length;
+		if (end > expectedLength)
+			return false;
+		if (bytes && start >= bytesStart && end <= bytesStart + bytes.length)
+			return true;
+
+		// Each Base64 group represents three bytes. Start at the group containing the requested offset.
+		var firstGroup = Math.floor(start / 3);
+		var lastGroup = Math.ceil(Math.max(end, readAheadEnd || end) / 3);
+		bytesStart = firstGroup * 3;
+		var encoded = sBase64.slice(encodedStart + firstGroup * 4, encodedStart + lastGroup * 4);
+		bytes = AscCommon.Base64.decode(encoded, false, Math.min(expectedLength, lastGroup * 3) - bytesStart);
+		return end <= bytesStart + bytes.length;
+	}
+
+	function readLong(pos)
+	{
+		pos -= bytesStart;
+		return (bytes[pos] | (bytes[pos + 1] << 8) | (bytes[pos + 2] << 16)
+			| (bytes[pos + 3] << 24)) >>> 0;
+	}
+	function readItems(start, end, visit)
+	{
+		while (start < end)
+		{
+			if (start + 5 > end || !ensureRange(start, 5, Math.min(documentEnd, start + 1024)))
+				return false;
+			var length = readLong(start + 1);
+			var next = start + 5 + length;
+			if (next > end || next < start || !visit(bytes[start - bytesStart], start + 5, next, length))
+				return false;
+			start = next;
+		}
+		return start === end;
+	}
+	var markerCount = 0;
+	var hasLastRun = false;
+	function readRun(start, end)
+	{
+		return readItems(start, end, function(runType, runStart, runEnd)
+		{
+			if (runType === c_oSerRunType.rPr)
+				return true;
+			if (runType !== c_oSerRunType.Content)
+				return false;
+			return readItems(runStart, runEnd, function(itemType, itemStart, itemEnd, length)
+			{
+				if (itemType === c_oSerRunType._LastRun)
+				{
+					hasLastRun = true;
+					return length === 0;
+				}
+				if (itemType !== c_oSerRunType.footnoteRef
+					&& itemType !== c_oSerRunType.endnoteRef)
+					return false;
+				markerCount++;
+				return length === 0;
+			});
+		});
+	}
+	function readContent(start, end)
+	{
+		var pending = [[start, end]];
+		while (pending.length)
+		{
+			var range = pending.pop();
+			if (!readItems(range[0], range[1], function(type, itemStart, itemEnd)
+			{
+				if (type === c_oSerParType.Run)
+					return readRun(itemStart, itemEnd);
+				if (type === c_oSerParType.Ins || type === c_oSerParType.MoveTo
+					|| type === c_oSerParType.Del || type === c_oSerParType.MoveFrom)
+				{
+					var hasContent = false;
+					var validRevision = readItems(itemStart, itemEnd, function(revisionType,
+						revisionStart, revisionEnd)
+					{
+						if (revisionType === c_oSerProp_RevisionType.Id
+							|| revisionType === c_oSerProp_RevisionType.Author
+							|| revisionType === c_oSerProp_RevisionType.Date
+							|| revisionType === c_oSerProp_RevisionType.UserId)
+							return true;
+						if (revisionType !== c_oSerProp_RevisionType.Content || hasContent)
+							return false;
+						hasContent = true;
+						pending.push([revisionStart, revisionEnd]);
+						return true;
+					});
+					return validRevision && hasContent;
+				}
+				if (type === c_oSerParType.Hyperlink)
+				{
+					var hasLinkContent = false;
+					var validLink = readItems(itemStart, itemEnd, function(linkType, linkStart, linkEnd)
+					{
+						if (linkType === c_oSer_HyperlinkType.Link
+							|| linkType === c_oSer_HyperlinkType.Anchor
+							|| linkType === c_oSer_HyperlinkType.Tooltip
+							|| linkType === c_oSer_HyperlinkType.History)
+							return true;
+						if (linkType !== c_oSer_HyperlinkType.Content || hasLinkContent)
+							return false;
+						hasLinkContent = true;
+						pending.push([linkStart, linkEnd]);
+						return true;
+					});
+					return validLink && hasLinkContent;
+				}
+				return false;
+			}))
+				return false;
+		}
+		return true;
+	}
+
+	if (!ensureRange(0, 1))
+		return false;
+	var tableCount = bytes[0];
+	var directoryEnd = 1 + tableCount * 5;
+	if (!ensureRange(0, directoryEnd))
+		return false;
+	var documentOffset = -1;
+	for (var pos = 1; pos < directoryEnd; pos += 5)
+	{
+		if (bytes[pos] === c_oSerTableTypes.Document)
+		{
+			documentOffset = readLong(pos + 1);
+			break;
+		}
+	}
+	if (documentOffset < directoryEnd)
+		return false;
+	if (!ensureRange(documentOffset, 4))
+		return false;
+	var documentEnd = documentOffset + 4 + readLong(documentOffset);
+	if (documentEnd < documentOffset || documentEnd > expectedLength)
+		return false;
+
+	var paragraphCount = 0;
+	var valid = readItems(documentOffset + 4, documentEnd, function(type, start, end)
+	{
+		if (type !== c_oSerParType.Par || ++paragraphCount !== 1)
+			return false;
+		return readItems(start, end, function(parType, parStart, parEnd)
+		{
+			if (parType === c_oSerParType.pPr || parType === c_oSerParType.ParaID
+				|| parType === c_oSerParType.TextID)
+				return true;
+			if (parType !== c_oSerParType.Content)
+				return false;
+			return readContent(parStart, parEnd);
+		});
+	});
+	return valid && paragraphCount === 1 && markerCount > 0 && hasLastRun;
+}
+
 //---------------------------------------------------------export---------------------------------------------------
 window['AscCommonWord'] = window['AscCommonWord'] || {};
+window['AscCommonWord'].IsLegacyNoteMarkerOnlyCopy = IsLegacyNoteMarkerOnlyCopy;
 window["AscCommonWord"].BinaryFileReader = BinaryFileReader;
 window["AscCommonWord"].BinaryFileWriter = BinaryFileWriter;
 window["AscCommonWord"].EThemeColor = EThemeColor;

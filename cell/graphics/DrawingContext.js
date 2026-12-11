@@ -887,6 +887,9 @@
 		res.descender = factor * d;
 		res.lineGap = factor * (fm.m_lLineHeight - fm.m_lAscender - d);
 
+		if (!fm.m_pFont)
+			AscFonts.ReportUnusableTextFont(this.font.getName());
+
 		var faceMetrics = fm.m_pFont.cellGetMetrics();
 		res.nat_scale = faceMetrics[0];
 		res.nat_y1 = faceMetrics[1];

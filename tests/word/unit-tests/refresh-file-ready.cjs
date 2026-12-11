@@ -12,7 +12,12 @@ function loadMethod(file, prefix, name, globals = {}) {
         text = source(file).replace(/([\w.]+)[ \t]+=/g, '$1 =');
         normalizedSources.set(file, text);
     }
-    return vm.runInNewContext('(' + method(text, name, prefix) + ')', {c_oEditorId: AscCommon.c_oEditorId, ...globals});
+    const pastePreflight = file === 'word/api.js' && name === 'asc_PasteData'
+        ? text.slice(text.indexOf('function isLegacyNoteMarkerOnlyPaste('),
+            text.indexOf('asc_docs_api.prototype.asc_PasteData ='))
+        : '';
+    return vm.runInNewContext(pastePreflight + '(' + method(text, name, prefix) + ')',
+        {c_oEditorId: AscCommon.c_oEditorId, ...globals});
 }
 
 const loadCancellationMethods = [
@@ -130,7 +135,13 @@ test('closing the PDF renderer clears content readiness even with an invalid fil
     assert.equal(viewer.isDocumentReady, false);
 });
 
-function createBaseRefreshHarness() {
+// Numeric close codes as defined in common/docscoapicommon.js.
+const sdkCloseCodes = {
+    serverShutdown: 4001, sessionIdle: 4002, sessionAbsolute: 4003, accessDeny: 4004, jwtExpired: 4005,
+    jwtError: 4006, drop: 4007, updateVersion: 4008, noCache: 4009, restore: 4010, quiet: 4011, reconnectFailed: 4012
+};
+
+function createBaseRefreshHarness(options = {}) {
     const timers = new Map();
     let nextTimerId = 1;
     let globalLockCount = 0;
@@ -138,12 +149,13 @@ function createBaseRefreshHarness() {
     const c_oAscAsyncActionType = {Empty: 0, BlockInteraction: 1, Information: 2};
     const c_oAscAsyncAction = {Disconnect: 10, RefreshFile: 11, Open: 12, ApplyChanges: 13, LoadDocumentFonts: 14, LoadDocumentImages: 15, LoadFont: 16, LoadImage: 17};
     const c_oAscRestrictionType = {None: 0, View: 1};
-    const c_oCloseCode = {quiet: 1, sessionIdle: 2, updateVersion: 3, noCache: 4, restore: 5, drop: 6};
+    const c_oCloseCode = options.sdkCloseCodes ? {...sdkCloseCodes} :
+        {quiet: 1, sessionIdle: 2, updateVersion: 3, noCache: 4, restore: 5, drop: 6};
     const Asc = {
         c_oAscAsyncActionType,
         c_oAscAsyncAction,
         c_oAscRestrictionType,
-        c_oAscError: {Level: {Critical: -1, NoCritical: 0}, ID: {Unknown: 0, UpdateVersion: 1, Drop: 99}}
+        c_oAscError: {Level: {Critical: -1, NoCritical: 0}, ID: {Unknown: 0, UpdateVersion: 1, Drop: 99, SessionAbsolute: -120}}
     };
     const coApis = [];
     const baseCommon = {
@@ -151,7 +163,8 @@ function createBaseRefreshHarness() {
         c_oCloseCode,
         ConnectionState: {WaitAuth: 1, ClosedCoAuth: 3, ClosedAll: 4},
         getDisconnectErrorCode: (_loaded, code) =>
-            code === c_oCloseCode.updateVersion ? Asc.c_oAscError.ID.UpdateVersion : Asc.c_oAscError.ID.Drop,
+            code === c_oCloseCode.updateVersion ? Asc.c_oAscError.ID.UpdateVersion :
+                code === c_oCloseCode.sessionAbsolute ? Asc.c_oAscError.ID.SessionAbsolute : Asc.c_oAscError.ID.Drop,
         getEnableDownloadByCloseCode: () => false,
         CollaborativeEditing: {
             Clear: noop,
@@ -162,6 +175,7 @@ function createBaseRefreshHarness() {
             this.disconnectCalls = [];
             this.connect = () => { this.connectCalls++; };
             this.disconnect = code => { this.disconnectCalls.push(code); };
+            this.sendClientLog = noop;
             this.get_state = () => 0;
             coApis.push(this);
         }
@@ -228,10 +242,12 @@ function createBaseRefreshHarness() {
     }
     const handlerGlobals = {...globals, t: api};
     const onDisconnect = loadMethod('common/apiBase.js', 'this.CoAuthoringApi.', 'onDisconnect', handlerGlobals);
+    const onSession = loadMethod('common/apiBase.js', 'this.CoAuthoringApi.', 'onSession', handlerGlobals);
     const onServerVersion = loadMethod('common/apiBase.js', 'this.CoAuthoringApi.', 'onServerVersion', handlerGlobals);
     const onFirstLoadChangesEnd = loadMethod('common/apiBase.js', 'this.CoAuthoringApi.', 'onFirstLoadChangesEnd', handlerGlobals);
     api._coAuthoringInit = function() {
         this.CoAuthoringApi.onDisconnect = onDisconnect;
+        this.CoAuthoringApi.onSession = onSession;
         this.CoAuthoringApi.onServerVersion = onServerVersion;
         this.CoAuthoringApi.onFirstLoadChangesEnd = onFirstLoadChangesEnd;
     };
@@ -267,6 +283,7 @@ test('refreshFile ends an active Disconnect before starting RefreshFile and rest
     assert.equal(api.restrictions, c_oAscRestrictionType.View);
     assert.equal(harness.getGlobalLock(), true);
     assert.deepEqual(events, [
+        ['asc_onB24Disconnect', null],
         ['asc_onStartAction', c_oAscAsyncActionType.Information, c_oAscAsyncAction.Disconnect],
         ['asc_onEndAction', c_oAscAsyncActionType.Information, c_oAscAsyncAction.Disconnect],
         ['asc_onStartAction', c_oAscAsyncActionType.Information, c_oAscAsyncAction.RefreshFile]
@@ -283,6 +300,57 @@ test('refreshFile ends an active Disconnect before starting RefreshFile and rest
     assert.equal(api.restrictions, c_oAscRestrictionType.None);
     assert.equal(harness.getGlobalLock(), false);
     assert.deepEqual(events.at(-1), ['asc_onEndAction', c_oAscAsyncActionType.Information, c_oAscAsyncAction.RefreshFile]);
+});
+
+test('onDisconnect reports the close code to the interface before any error or action', () => {
+    const plain = createBaseRefreshHarness();
+    plain.api.CoAuthoringApi.onDisconnect(null, undefined);
+    assert.deepEqual(plain.events[0], ['asc_onB24Disconnect', null]);
+    assert.deepEqual(plain.events[1],
+        ['asc_onStartAction', plain.c_oAscAsyncActionType.Information, plain.c_oAscAsyncAction.Disconnect]);
+    assert.equal(plain.events.filter(e => e[0] === 'asc_onB24Disconnect').length, 1);
+
+    const cases = [
+        ['reconnect_failed', 'reconnectFailed', 4012, 'asc_onError'],
+        [null, 'serverShutdown', 4001, 'asc_onError'],
+        ['drop', 'drop', 4007, 'asc_onError'],
+        [null, 'updateVersion', 4008, 'asc_onError'],
+        [null, 'sessionIdle', 4002, 'asc_onStartAction']
+    ];
+    for (const [reason, name, code, next] of cases) {
+        const harness = createBaseRefreshHarness({sdkCloseCodes: true});
+        if (name === 'updateVersion')
+            harness.api.isDocumentModified = () => true;
+        harness.api.CoAuthoringApi.onDisconnect(reason, harness.c_oCloseCode[name]);
+        assert.deepEqual(harness.events[0], ['asc_onB24Disconnect', code], name);
+        assert.equal(harness.events[1][0], next, name);
+        assert.equal(harness.events.filter(e => e[0] === 'asc_onB24Disconnect').length, 1, name);
+    }
+});
+
+test('SessionAbsolute from onSession reports 4003 before the session error', () => {
+    const harness = createBaseRefreshHarness({sdkCloseCodes: true});
+    const {api, events, c_oCloseCode} = harness;
+    // The real CDocsCoApi.disconnect(code, reason) ends up in onDisconnect(reason, code).
+    api.CoAuthoringApi.disconnect = function(code, reason) { this.onDisconnect(reason, code); };
+
+    api.CoAuthoringApi.onSession({code: c_oCloseCode.sessionAbsolute, reason: 'expired', interval: 0});
+
+    assert.deepEqual(events[0], ['asc_onB24Disconnect', 4003]);
+    assert.deepEqual(events[1], ['asc_onError', -120, harness.Asc.c_oAscError.Level.NoCritical]);
+    assert.equal(events.filter(e => e[0] === 'asc_onB24Disconnect').length, 1);
+});
+
+test('onDisconnect does not report a close code for a previous connection or a quiet close', () => {
+    const quiet = createBaseRefreshHarness({sdkCloseCodes: true});
+    quiet.api.CoAuthoringApi.onDisconnect(null, quiet.c_oCloseCode.quiet);
+    assert.deepEqual(quiet.events, []);
+
+    const stale = createBaseRefreshHarness({sdkCloseCodes: true});
+    const previous = stale.api.CoAuthoringApi;
+    stale.api.CoAuthoringApi = new stale.common.CDocsCoApi();
+    previous.onDisconnect('reconnect_failed', stale.c_oCloseCode.reconnectFailed);
+    assert.deepEqual(stale.events, []);
 });
 
 test('refreshFile infinity-loop branch clears Disconnect and resets ServerIdWaitAction for subsequent refreshes', () => {
@@ -1090,8 +1158,7 @@ test('a failed source download can reopen the same key with the refreshed config
 
 test('source download recovery preserves edits and ordinary opening errors', () => {
     const expired = workingCopyUrl(1);
-    for (const [url, modified, callback, type, code, ready = false] of [
-        [expired, false, true, 'open', -81, true],
+    for (const [url, modified, callback, type, code] of [
         [expired, true, true, 'open', -81],
         [expired, false, false, 'open', -81],
         [expired, false, true, 'reopen', -81],
@@ -1101,14 +1168,27 @@ test('source download recovery preserves edits and ordinary opening errors', () 
     ]) {
         const {api, events, coApis} = createOpenCommandHarness({URL});
         api.documentUrl = url;
-        api.isDocumentLoadComplete = ready;
         api.isDocumentModified = () => modified;
         api.asc_checkNeedCallback = () => callback;
         api.CoAuthoringApi.onDocumentOpen({data: {type, status: 'err', data: code}});
         assert.deepEqual(events.map(([name]) => name), ['asc_onError']);
         assert.deepEqual(coApis[0].disconnectCalls, []);
-        assert.equal(api.isDocumentLoadComplete, ready);
+        assert.equal(api.isDocumentLoadComplete, false);
     }
+});
+
+test('a late source download error does not interrupt an accepted open', () => {
+    const {api, coApis, events, openRequests, c_oAscError} = createOpenCommandHarness({URL});
+    api.documentUrl = workingCopyUrl(1);
+    coApis[0].onDocumentOpen({data: {type: 'open', status: 'ok', data: {'Editor.bin': '/cached.bin'}}});
+    const failed = {data: {type: 'open', status: 'err', data: -81}};
+    coApis[0].onDocumentOpen(failed);
+    openRequests[0].callback(c_oAscError.ID.No, {});
+    coApis[0].onDocumentOpen(failed);
+    api.isDocumentLoadComplete = true;
+    coApis[0].onDocumentOpen(failed);
+    assert.deepEqual(events, []);
+    assert.deepEqual(coApis[0].disconnectCalls, []);
 });
 
 test('a newly created frame with an already expired configuration leaves the retry to the host', () => {
@@ -3610,6 +3690,7 @@ test('Word refreshFile cancels active and queued plugin pastes without running q
         g_clipboardBase: {bSaveFormat: true},
         g_specialPasteHelper: {Paste_Process_Start: noop},
         checkOnlyOneImage: () => false,
+        searchBinaryClass: () => null,
         History: {Clear: noop, Is_LastPointEmpty: () => true},
         g_oIdCounter: {Clear: noop},
         g_oTableId: {Clear: noop},

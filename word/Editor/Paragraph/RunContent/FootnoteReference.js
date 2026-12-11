@@ -58,7 +58,7 @@
 		this.Run          = null;
 		this.Widths       = [];
 
-		if (this.Footnote)
+		if (this.Footnote && (this.Type === para_FootnoteReference || this.Type === para_EndnoteReference))
 			this.Footnote.SetRef(this);
 	}
 	CRunFootnoteReference.prototype = Object.create(AscWord.CRunElementBase.prototype);
@@ -158,7 +158,7 @@
 		// false -> String2 : CustomMark
 		this.Footnote = g_oTableId.Get_ById(Reader.GetString2());
 		
-		if (this.Footnote)
+		if (this.Footnote && (this.Type === para_FootnoteReference || this.Type === para_EndnoteReference))
 			this.Footnote.SetRef(this);
 		
 		if (false === Reader.GetBool())

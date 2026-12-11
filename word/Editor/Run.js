@@ -3175,6 +3175,13 @@ ParaRun.prototype.GetSelectedText = function(bAll, bClearText, oPr)
 
         switch ( ItemType )
         {
+			case para_FootnoteRef:
+			case para_EndnoteRef:
+			{
+				if (oPr && oPr.NoteRefText && typeof Item.ClipboardText === 'string')
+					Str += Item.ClipboardText;
+				break;
+			}
             case para_Drawing:
             case para_Numbering:
             case para_PresentationNumbering:

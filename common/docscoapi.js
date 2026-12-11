@@ -129,6 +129,15 @@
       this._CoAuthoringApi.onUnSaveLock = function() {
         t.callback_OnUnSaveLock();
       };
+      this._CoAuthoringApi.onEditEvidence = function(evidence) {
+        if (t.onEditEvidence) {
+          try {
+            t.onEditEvidence(evidence);
+          } catch (e) {
+            // Evidence subscribers must not interrupt coauthoring protocol handling.
+          }
+        }
+      };
       this._CoAuthoringApi.onRecalcLocks = function(e) {
         t.callback_OnRecalcLocks(e);
       };
@@ -166,9 +175,9 @@
     }
     return undefined;
   };
-  CDocsCoApi.prototype.setDocId = function(docId) {
+  CDocsCoApi.prototype.setDocId = function(docId, resetEditEvidence) {
     if (this._CoAuthoringApi) {
-      return this._CoAuthoringApi.setDocId(docId)
+      return this._CoAuthoringApi.setDocId(docId, resetEditEvidence)
     }
   };
   CDocsCoApi.prototype.setBinaryChanges = function(binaryChanges) {
@@ -358,9 +367,9 @@
     }
   };
 
-  CDocsCoApi.prototype.disconnect = function(opt_code, opt_reason) {
+  CDocsCoApi.prototype.disconnect = function(opt_code, opt_reason, retireRoom) {
     if (this._CoAuthoringApi && this._onlineWork) {
-      this._CoAuthoringApi.disconnect(opt_code, opt_reason);
+      this._CoAuthoringApi.disconnect(opt_code, opt_reason, retireRoom);
     }
   };
 
@@ -626,6 +635,12 @@
     //server changes index
     //todo: replace changesIndex with syncChangesIndex. changesIndex has different value in single editing mode
     this.syncChangesIndex = 0;
+    this._editEvidenceKey = null;
+    this._editEvidenceIndex = null;
+    this._editEvidenceSoleWriter = false;
+    this._editEvidencePending = null;
+    this._editEvidenceLastEnd = 0;
+    this._editEvidence = null;
     // Additional information for Excel
     this.excelAdditionalInfo = null;
     // Unlock document
@@ -836,6 +851,9 @@
   };
 
   DocsCoApi.prototype.unSaveLock = function() {
+    if (this._editEvidencePending) {
+      this._invalidateEditEvidence();
+    }
     // ToDo stop calling unSaveLock on disconnect!
     var t = this;
     this.unSaveLockCallbackErrorTimeOutId = window.setTimeout(function() {
@@ -856,8 +874,11 @@
     this.saveChanges(this.arrayChanges, this.currentIndex, undefined, undefined, reSaveType);
   };
 
-  DocsCoApi.prototype.saveChanges = function(arrayChanges, currentIndex, deleteIndex, excelAdditionalInfo, reSave) {
-    if (null === currentIndex) {
+  DocsCoApi.prototype.saveChanges = function(arrayChanges, currentIndex, deleteIndex, excelAdditionalInfo, reSave, continueEditEvidence) {
+    var firstPart = null === currentIndex;
+    var canTrack = firstPart ? ConnectionState.Authorized === this._state || ConnectionState.AskSaveChanges === this._state :
+      continueEditEvidence && ConnectionState.SaveChanges === this._state;
+    if (firstPart) {
       this.deleteIndex = deleteIndex;
       if (null != this.deleteIndex && -1 !== this.deleteIndex) {
         this.deleteIndex += this.changesIndex;
@@ -898,17 +919,26 @@
       this._serverChangesSize += arrayChanges.reduce((s, c) => s + c.length, 0);
     }
     let _changes = this.binaryChanges ? arrayChanges.slice(startIndex, endIndex) : JSON.stringify(arrayChanges.slice(startIndex, endIndex));
-    this._send({'type': 'saveChanges', 'changes': _changes,
+    var request = {'type': 'saveChanges', 'changes': _changes,
       'startSaveChanges': (startIndex === 0), 'endSaveChanges': (endIndex === arrayChanges.length),
       'isCoAuthoring': this.isCoAuthoring, 'isExcel': this._isExcel, 'deleteIndex': this.deleteIndex,
       'excelAdditionalInfo': this.excelAdditionalInfo ? JSON.stringify(this.excelAdditionalInfo) : null,
-        'unlock': this.canUnlockDocument, 'releaseLocks': this.canReleaseLocks, 'reSave': reSave});
+        'unlock': this.canUnlockDocument, 'releaseLocks': this.canReleaseLocks, 'reSave': reSave};
+    this._trackEditEvidenceSave(request, endIndex - startIndex, canTrack && !reSave);
+    this._send(request);
   };
 
   DocsCoApi.prototype.unLockDocument = function(isSave, deleteIndex) {
     this.deleteIndex = deleteIndex;
     if (null != this.deleteIndex && -1 !== this.deleteIndex) {
       this.deleteIndex += this.changesIndex;
+    }
+    var end = this._editEvidenceIndex;
+    if (null === end && this._editEvidence) {
+      end = this._editEvidence.endIndex;
+    }
+    if (this._editEvidencePending || this._editEvidenceTruncates(this.deleteIndex, end)) {
+      this._invalidateEditEvidence();
     }
     this._send({'type': 'unLockDocument', 'isSave': isSave, 'unlock': this.canUnlockDocument,
       'deleteIndex': this.deleteIndex, 'releaseLocks': this.canReleaseLocks});
@@ -926,8 +956,15 @@
     this.socketio.connect();
   };
 
-  DocsCoApi.prototype.disconnect = function(opt_code, opt_reason) {
+  DocsCoApi.prototype.disconnect = function(opt_code, opt_reason, retireRoom) {
     // Disconnect initiated by us
+    this._editEvidencePending = null;
+    this._editEvidenceIndex = null;
+    if (retireRoom) {
+      // Changing rooms ends observation without revoking evidence already sent for this room.
+      this._editEvidenceKey = null;
+      this._editEvidence = null;
+    }
     this.isCloseCoAuthoring = true;
     if (opt_code) {
       this.onDisconnect(opt_reason, opt_code);
@@ -1019,6 +1056,15 @@
 
     if (data !== null && typeof data === "object") {
       if (this._state > 0) {
+        if ('saveChanges' === data['type'] && null !== this._editEvidenceIndex) {
+          var pending = this._editEvidencePending;
+          if (pending && pending.request === data && false !== this.socketio['connected']) {
+            pending.request = null;
+            pending.sent = true;
+          } else {
+            this._invalidateEditEvidence();
+          }
+        }
         this.socketio.emit("message", data);
       } else {
         this._msgBuffer.push(data);
@@ -1084,6 +1130,20 @@
   };
 
   DocsCoApi.prototype._onRefreshToken = function(jwt) {
+    if (jwt && this._editEvidenceKey) {
+      // The server's auth data can override the key requested by the document model.
+      var roomKey;
+      try {
+        var claims = JSON.parse(window.atob(jwt.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+        roomKey = claims['document']['key'];
+      } catch (e) {
+        // A token without a readable key cannot corroborate the room.
+      }
+      if (roomKey !== this._editEvidenceKey) {
+        this._editEvidenceKey = null;
+        this._invalidateEditEvidence();
+      }
+    }
     this.jwtOpen = undefined;
     if (this.socketio) {
       if (this.socketio["auth"]) {
@@ -1197,10 +1257,17 @@
   };
 
   DocsCoApi.prototype._documentOpen = function(data) {
+    if (data && data['data'] && 'updateversion' === data['data']['status']) {
+      this._invalidateEditEvidence();
+    }
     this.onDocumentOpen(data);
   };
 
   DocsCoApi.prototype._onSaveChanges = function(data, useEncryption) {
+    // The server publishes these messages to the other connections, before the chunks are joined or decrypted.
+    if (!useEncryption) {
+      this._invalidateEditEvidence();
+    }
     if (!this.check_state()) {
       if (!this.get_isAuth()) {
         this._authOtherChanges.push(data);
@@ -1294,8 +1361,90 @@
 			this._sendBufferedLocks();
 		}
 	};
+  DocsCoApi.prototype._clearEditEvidence = function() {
+    var evidence = this._editEvidence;
+    this._editEvidence = null;
+    if (evidence && this.onEditEvidence) {
+      this.onEditEvidence({'editorKey': evidence.editorKey, 'state': 'unknown'});
+    }
+  };
+
+  DocsCoApi.prototype._invalidateEditEvidence = function() {
+    this._editEvidencePending = null;
+    this._editEvidenceIndex = null;
+    this._clearEditEvidence();
+  };
+
+  DocsCoApi.prototype._editEvidenceTruncates = function(deleteIndex, end) {
+    return null != deleteIndex && -1 !== deleteIndex &&
+      (!Number.isSafeInteger(deleteIndex) || deleteIndex < 0 || null !== end && deleteIndex < end);
+  };
+
+  DocsCoApi.prototype._trackEditEvidenceSave = function(request, count, canTrack) {
+    var start = this._editEvidenceIndex;
+    var first = request['startSaveChanges'];
+    var deleteIndex = request['deleteIndex'];
+    var clearsEvidence = first && this._editEvidence && this._editEvidenceTruncates(deleteIndex, this._editEvidence.endIndex);
+    if (this._editEvidencePending || (null !== start && !canTrack)) {
+      this._invalidateEditEvidence();
+      return;
+    }
+    if (null === start || !this._editEvidenceKey || !this._editEvidenceSoleWriter) {
+      if (clearsEvidence) {
+        this._clearEditEvidence();
+      }
+      return;
+    }
+    if (first && null != deleteIndex && -1 !== deleteIndex) {
+      if (!Number.isSafeInteger(deleteIndex) || deleteIndex < 0) {
+        this._invalidateEditEvidence();
+        return;
+      }
+      // The server applies deleteIndex only at the start of a save and only to an existing suffix.
+      start = Math.min(start, deleteIndex);
+    }
+    var endIndex = start + count;
+    if (!Number.isSafeInteger(endIndex)) {
+      this._invalidateEditEvidence();
+      return;
+    }
+    var final = request['endSaveChanges'];
+    // Responses carry no save ID. A previously requested end can be a late response after a rewrite.
+    var canPublish = final && count > 0 && endIndex > this._editEvidenceLastEnd;
+    if (final) {
+      this._editEvidenceLastEnd = Math.max(this._editEvidenceLastEnd, endIndex);
+    }
+    this._editEvidencePending = {request: request, editorKey: this._editEvidenceKey, endIndex: endIndex,
+      final: final, canPublish: canPublish, sent: false};
+    if (clearsEvidence) {
+      this._clearEditEvidence();
+    }
+  };
+
+  DocsCoApi.prototype._takeEditEvidenceSave = function(data, final) {
+    var pending = this._editEvidencePending;
+    this._editEvidencePending = null;
+    if (!pending) {
+      if (null !== this._editEvidenceIndex && this._editEvidenceIndex !== data['syncChangesIndex'] &&
+          (!final || -1 !== data['syncChangesIndex'] || -1 !== data['time'])) {
+        this._invalidateEditEvidence();
+      }
+      return null;
+    }
+    var acceptedAt = data['time'];
+    if (!pending.sent || pending.final !== final || pending.editorKey !== this._editEvidenceKey ||
+        ConnectionState.SaveChanges !== this._state || pending.endIndex !== data['syncChangesIndex'] ||
+        final && pending.canPublish && (!Number.isSafeInteger(acceptedAt) || acceptedAt <= 0)) {
+      this._invalidateEditEvidence();
+      return null;
+    }
+    this._editEvidenceIndex = pending.endIndex;
+    return pending;
+  };
 
   DocsCoApi.prototype._onUnSaveLock = function(data) {
+    var socket = this.socketio;
+    var evidence = this._takeEditEvidenceSave(data, true);
     // Clear the previous save timer
     if (null !== this.saveCallbackErrorTimeOutId) {
       clearTimeout(this.saveCallbackErrorTimeOutId);
@@ -1323,6 +1472,14 @@
 
     if (undefined !== data['syncChangesIndex'] && -1 !== data['syncChangesIndex']) {
       this.syncChangesIndex = data['syncChangesIndex'];
+    }
+
+    if (evidence && evidence.canPublish && socket === this.socketio && evidence.editorKey === this._editEvidenceKey &&
+        evidence.endIndex === this._editEvidenceIndex) {
+      this._editEvidence = {editorKey: evidence.editorKey, endIndex: evidence.endIndex};
+      if (this.onEditEvidence) {
+        this.onEditEvidence({'editorKey': evidence.editorKey, 'state': 'known', 'acceptedAtMs': data['time']});
+      }
     }
 	
     if (this.onUnSaveLock) {
@@ -1365,6 +1522,7 @@
   };
 
   DocsCoApi.prototype._onSavePartChanges = function(data) {
+    var evidence = this._takeEditEvidenceSave(data, false);
     // Clear the previous timer
     if (null !== this.saveCallbackErrorTimeOutId) {
       clearTimeout(this.saveCallbackErrorTimeOutId);
@@ -1379,7 +1537,7 @@
       this.syncChangesIndex = data['syncChangesIndex'];
     }
 
-    this.saveChanges(this.arrayChanges, this.currentIndexEnd);
+    this.saveChanges(this.arrayChanges, this.currentIndexEnd, undefined, undefined, undefined, Boolean(evidence));
   };
 
   DocsCoApi.prototype._onPreviousLocks = function(locks, previousLocks) {
@@ -1446,7 +1604,19 @@
     this._countUsers = countUsersNew;
     return usersStateChanged;
   };
+  DocsCoApi.prototype._updateEditEvidenceWriters = function(participants) {
+    var writers = Array.isArray(participants) && participants.filter(function(user) {
+      return !user || true !== user['view'];
+    });
+    this._editEvidenceSoleWriter = Boolean(writers && 1 === writers.length && writers[0] &&
+      false === writers[0]['view'] && writers[0]['id'] === this._userId);
+    if (!this._editEvidenceSoleWriter) {
+      this._invalidateEditEvidence();
+    }
+  };
+
   DocsCoApi.prototype._onAuthParticipantsChanged = function(participants) {
+    this._updateEditEvidenceWriters(participants);
     this._participants = {};
     this._countEditUsers = 0;
     this._countUsers = 0;
@@ -1477,6 +1647,12 @@
     }
     var isWaitAuth = data['waitAuth'];
     var usersStateChanged;
+    var timestamp = data['participantsTimestamp'];
+    if (isWaitAuth || !Number.isSafeInteger(timestamp) || timestamp <= 0 || this._participantsTimestamp > timestamp) {
+      this._invalidateEditEvidence();
+    } else {
+      this._updateEditEvidenceWriters(data['participants']);
+    }
     if(isWaitAuth && !(this.onConnectionStateChanged && (!this._participantsTimestamp || this._participantsTimestamp <= data['participantsTimestamp']))) {
       var errorMsg = 'Error: connection state changed waitAuth' +
           ';onConnectionStateChanged:' + !!this.onConnectionStateChanged +
@@ -1516,6 +1692,11 @@
 
   DocsCoApi.prototype._onDisconnectReason = function(data) {
     var code = data && data['code'] || c_oCloseCode.drop;
+    this._editEvidencePending = null;
+    this._editEvidenceIndex = null;
+    if (c_oCloseCode.updateVersion === code) {
+      this._invalidateEditEvidence();
+    }
     this.onDisconnect(data ? data['description'] : '', code);
   };
 
@@ -1540,6 +1721,10 @@
 
   DocsCoApi.prototype._onAuth = function(data) {
     var t = this;
+    if (this._isAuth) {
+      // Restore authorization does not supply the cursor or identify the server's journal branch.
+      this._invalidateEditEvidence();
+    }
     this._onRefreshToken(data['jwt']);
     if (true === this._isAuth) {
       this._state = ConnectionState.Authorized;
@@ -1623,7 +1808,11 @@
             this.onSaveChanges(changeOneUser[j], null, true);
         }
       }
-      this._updateAuthChanges();
+      var hadRemoteChanges = this._authOtherChanges.length > 0;
+      var authChangesIndex = this._updateAuthChanges();
+      if (!hadRemoteChanges && data['jwt'] && this._editEvidenceKey && this._editEvidenceSoleWriter) {
+        this._editEvidenceIndex = authChangesIndex;
+      }
       // Always send this - opening relies on it
       if (this.onFirstLoadChangesEnd) {
         this.onFirstLoadChangesEnd(data['openedAt']);
@@ -1638,6 +1827,9 @@
     //TODO: Add errors
   };
   DocsCoApi.prototype._onAuthChanges = function(data) {
+    if (this._isAuth) {
+      this._invalidateEditEvidence();
+    }
     this._authChanges.push(data["changes"]);
     this._send({'type': 'authChangesAck'});
   };
@@ -1664,6 +1856,7 @@
       }
     }
     this._authOtherChanges = [];
+    return changesIndex;
   };
 
   DocsCoApi.prototype.init = function(user, docid, documentCallbackUrl, token, editorType, documentFormatSave, docInfo, shardKey, wopiSrc, userSessionId, headingsColor, openCmd) {
@@ -1672,6 +1865,10 @@
     if ((tokenType !== "open" && tokenType !== "session") || (tokenType === "session" && !authToken)) {
       throw new TypeError("Invalid authentication token type or value");
     }
+    this._editEvidenceKey = null;
+    this._invalidateEditEvidence();
+    this._editEvidenceLastEnd = 0;
+    this._editEvidenceSoleWriter = false;
     this._user = user;
     this._docid = null;
     this._documentCallbackUrl = documentCallbackUrl;
@@ -1699,15 +1896,22 @@
     this.headingsColor = headingsColor;
 
     this.setDocId(docid);
+    this._editEvidenceKey = typeof docid === 'string' && docid ? docid : null;
     this._initSocksJs();
   };
   DocsCoApi.prototype.getDocId = function() {
     return this._docid;
   };
-  DocsCoApi.prototype.setDocId = function(docid) {
+  DocsCoApi.prototype.setDocId = function(docid, resetEditEvidence) {
     //todo may need to change sockjs_url
+    var changed = this._docid !== docid;
     this._docid = docid;
     this.socketio_url = AscCommon.getBaseUrlPathname() + '../../../../doc/' + docid + '/c';
+    if (changed || resetEditEvidence) {
+      // setDocId does not move an existing socket to another room.
+      this._editEvidenceKey = null;
+      this._invalidateEditEvidence();
+    }
   };
   DocsCoApi.prototype.getAuthCommand = function(opt_openCmd, opt_isIdle) {
     if (this._locks) {
@@ -1843,10 +2047,12 @@
         socket = io(options);
       }
       socket.on("connect", function () {
+        if (t.socketio !== socket) return;
         firstConnection = false;
         t._onServerOpen();
       });
       socket.on("disconnect", function (reason) {
+        if (t.socketio !== socket) return;
         //(explicit disconnection), the client will not try to reconnect and you need to manually call
         let explicit = 'io server disconnect' === reason || 'io client disconnect' === reason;
         t._onServerClose(explicit);
@@ -1856,6 +2062,7 @@
         }
       });
       socket.on('connect_error', function (err) {
+        if (t.socketio !== socket) return;
         //cases: every connect error and reconnect
         if (err.data) {
           //cases: authorization
@@ -1869,11 +2076,13 @@
         }
       });
       socket.io.on("reconnect_failed", function () {
+        if (t.socketio !== socket) return;
         //Fired when couldn't reconnect within reconnectionAttempts.
         t._onServerClose(true);
         t.onDisconnect("reconnect_failed", c_oCloseCode.reconnectFailed);
       });
       socket.on("message", function (data) {
+        if (t.socketio !== socket) return;
         t._onServerMessage(data);
       });
       this.socketio = socket;
@@ -1932,6 +2141,7 @@
 				this._onDisconnectReason(dataObject);
 				break;
 			case 'waitAuth'      : /*Waiting for auth to arrive, document is locked*/
+				this._invalidateEditEvidence();
 				break;
 			case 'error'      : /*Old SDK version*/
 				this._onDrop(dataObject);
@@ -1964,11 +2174,14 @@
 				this._onPRC(dataObject["responseKey"], false, dataObject["data"]);
 				break;
 			case 'updateVersion' :
+				this._invalidateEditEvidence();
 				this.onMiscEvent(dataObject);
 				break;
 		}
 	};
 	DocsCoApi.prototype._onServerClose = function (explicit) {
+		this._editEvidencePending = null;
+		this._editEvidenceIndex = null;
 		if (ConnectionState.SaveChanges === this._state) {
 			// Connection lost during save
 			this._isReSaveAfterAuth = true;

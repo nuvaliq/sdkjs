@@ -1728,12 +1728,8 @@ function BinaryPPTYLoader()
             }
         }
 
-        if(!uni_color.color){
-            return null;
-        }
-
         s.Seek2(read_end);
-        return uni_color;
+        return uni_color.color ? uni_color : null;
     };
 
     this.ReadColorMods = function()
@@ -3688,6 +3684,7 @@ function BinaryPPTYLoader()
         }
 
         s.Seek2(_e);
+        clrscheme.fillMissingColors();
     };
 
     this.ReadExtSchemeId = function()

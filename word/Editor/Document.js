@@ -8386,7 +8386,7 @@ CDocument.prototype.OnEndTextDrag = function(NearPos, bCopy)
 
 			this.CheckFormPlaceHolder = false;
 			DocContent.SetNewCommentsGuid(bCopy);
-			DocContent.Insert(NearPos, true);
+			DocContent.Insert(NearPos, true, bCopy);
 
 			this.Recalculate();
             this.UpdateSelection();

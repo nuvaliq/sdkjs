@@ -7514,6 +7514,7 @@ PasteProcessor.prototype =
 
 	_getTextFromContent: function (aContent, oPr) {
 		var ResultText = "";
+		oPr = Object.assign({}, oPr, {NoteRefText: true});
 		if (aContent) {
 			for (var Index = 0; Index < aContent.length; Index++)
 			{
@@ -10605,6 +10606,27 @@ PasteProcessor.prototype =
 			this.oCurParContentPos++;
 		}
 	},
+	_CommitHyperlinkToParagraph: function (hyperlink) {
+		if (!hyperlink.Content.length)
+			return;
+
+		if (this.pasteInPresentationShape) {
+			let textPr = new CTextPr();
+			textPr.Unifill = AscFormat.CreateUniFillSchemeColorWidthTint(11, 0);
+			textPr.Underline = true;
+			hyperlink.Apply_TextPr(textPr, undefined, true);
+		}
+
+		const styles = this.oLogicDocument && this.oLogicDocument.Styles;
+		if (hyperlink.Paragraph.bFromDocument && styles && styles.Default && styles.Default.Hyperlink && styles.Style) {
+			for (const element of hyperlink.Content) {
+				if (element.Type === para_Run) {
+					element.Set_RStyle(styles.Default.Hyperlink);
+				}
+			}
+		}
+		this._AddToParagraph(hyperlink);
+	},
 	_AddToParagraph: function (elem) {
 		if (null != this.oCurRun) {
 			if (para_Hyperlink === elem.Type) {
@@ -10917,6 +10939,14 @@ PasteProcessor.prototype =
 		}
 	},
 
+	_isBlockLevelSdtNode: function (node) {
+		if (!node || !node.nodeName || "w:sdt" !== node.nodeName.toLowerCase()) {
+			return false;
+		}
+		let isForm = node.attributes && node.attributes["form"] && node.attributes["form"].value === "t";
+		return !isForm && Boolean(node.getElementsByTagName && node.getElementsByTagName("p")[0]);
+	},
+
 	_ExecuteBlockLevelStd: function (node, pPr) {
 
 		//1. plain text (CInlineLevelSdt)
@@ -11184,8 +11214,8 @@ PasteProcessor.prototype =
 		};
 
 		let isForm = node && node.attributes && checkBoolAttr(node.attributes["form"]);
-		let isBlockLevelSdt = node.getElementsByTagName("p").length > 0;
-		let levelSdt = isBlockLevelSdt && !isForm ?
+		let isBlockLevelSdt = this._isBlockLevelSdtNode(node);
+		let levelSdt = isBlockLevelSdt ?
 			new CBlockLevelSdt(this.oLogicDocument, this.oDocument) :
 			new CInlineLevelSdt();
 
@@ -11255,12 +11285,12 @@ PasteProcessor.prototype =
 				levelSdt.ApplyComboBoxPr(oPr);
 			}
 
-			if (_type === "complexform" && AscCommon.IsSupportOFormFeature()) {
+			if (_type === "complexform" && AscCommon.IsSupportOFormFeature() && isForm) {
 				let complexFormPr = this._createComplexFormPr(node);
 				levelSdt.SetComplexFormPr(complexFormPr);
 			}
 
-			if (_type === "text" && AscCommon.IsSupportOFormFeature()) {
+			if (_type === "text" && AscCommon.IsSupportOFormFeature() && isForm && levelSdt.IsInlineLevel()) {
 				let textFormPr = this._createTextFormPr(node);
 				levelSdt.ApplyTextFormPr(textFormPr);
 			}
@@ -12258,6 +12288,16 @@ PasteProcessor.prototype =
 		//bAddParagraph is set to true when block element is encountered and at end of block element
 
 		var oThis = this;
+		var bPresentation = !PasteElementsId.g_bIsDocumentCopyPaste;
+		const target = this.oDocument;
+		const parseWordSdt = !bPresentation && this.pasteInExcel !== true && this.pasteInPresentationShape !== true;
+		let parseWordBlockSdt = parseWordSdt && !(target && target.bPresentation);
+		if (parseWordBlockSdt && target && target.GetDocPosType() === docpostype_DrawingObjects) {
+			// Drawing text conversion flattens inline controls and drops block controls.
+			const drawingObjects = target.DrawingObjects || this.oLogicDocument.DrawingObjects;
+			const drawingContent = drawingObjects && drawingObjects.getTargetDocContent();
+			parseWordBlockSdt = !(drawingContent && drawingContent.bPresentation);
+		}
 		var bRootHasBlock = false;//If root has block element, then all children should be considered paragraphs
 		//For Root node don't look at styles and don't add text
 		//var presentation = editor.WordControl.m_oLogicDocument;
@@ -12300,13 +12340,15 @@ PasteProcessor.prototype =
 
 
 			var checkPreviousNotSpaceText = function (_node) {
-				if (!_node || oThis._IsBlockElem(_node.nodeName.toLowerCase())) {
+				if (!_node || oThis._IsBlockElem(_node.nodeName.toLowerCase()) ||
+					(parseWordBlockSdt && oThis._isBlockLevelSdtNode(_node))) {
 					return false;
 				}
 
 				let _previousSibling = _node.previousSibling;
 				while (_previousSibling) {
-					if (oThis._IsBlockElem(_previousSibling.nodeName.toLowerCase())) {
+					if (oThis._IsBlockElem(_previousSibling.nodeName.toLowerCase()) ||
+						(parseWordBlockSdt && oThis._isBlockLevelSdtNode(_previousSibling))) {
 						return false;
 					}
 					let siblingText = _previousSibling.textContent;
@@ -12740,17 +12782,33 @@ PasteProcessor.prototype =
 
 		let checkBlockNext = function (node) {
 			let nextSibling = node && node.nextSibling;
+			let hasFollowingBreak = false;
+			let hasInlineContent = false;
 			while (nextSibling) {
 				if (Node.TEXT_NODE === nextSibling.nodeType) {
 					let textContent = nextSibling.nodeValue;
 					if (textContent && textContent.trim().length > 0) {
 						return false;
 					}
+					if (parseWordBlockSdt && textContent && textContent.indexOf("\u00a0") !== -1) {
+						hasInlineContent = true;
+					}
+				} else if (parseWordBlockSdt && !hasInlineContent && Node.COMMENT_NODE === nextSibling.nodeType &&
+						nextSibling.nodeValue && !oThis.pasteInExcel &&
+						oThis.apiEditor && oThis.apiEditor["asc_isSupportFeature"] &&
+						oThis.apiEditor["asc_isSupportFeature"]("ooxml") &&
+						oThis.isSupportPasteMathContent(nextSibling.nodeValue, true) &&
+						0 === nextSibling.nodeValue.replace("[if gte msEquation 12]>", "").indexOf("<m:oMath>")) {
+					hasInlineContent = true;
 				} else if (Node.ELEMENT_NODE === nextSibling.nodeType &&
 						 nextSibling.nodeName.toLowerCase() === "br") {
+					hasFollowingBreak = true;
 				} else if (Node.ELEMENT_NODE === nextSibling.nodeType) {
 					let nodeName = nextSibling.nodeName.toLowerCase();
-					return oThis._IsBlockElem(nodeName)
+					// The block boundary replaces the last unmarked break, leaving any blank lines before it.
+					return oThis._IsBlockElem(nodeName) || (parseWordBlockSdt && !hasFollowingBreak && !hasInlineContent &&
+						pPr["mso-special-character"] !== "line-break" && pPr["mso-column-break-before"] !== "always" &&
+						oThis._isBlockLevelSdtNode(nextSibling));
 				}
 				nextSibling = nextSibling.nextSibling;
 			}
@@ -12909,6 +12967,13 @@ PasteProcessor.prototype =
 				History.TurnOff();
 				let bAddNewParagraph = oThis._parseMathContent(_child, oPar);
 				History.TurnOn();
+
+				if (bAddNewParagraph === false && parseWordBlockSdt && bAddParagraph) {
+					const previous = oThis.aContent[oThis.aContent.length - 1];
+					if (previous && previous.IsBlockLevelSdt()) {
+						bAddParagraph = oThis._Decide_AddParagraph(node, pPr, bAddParagraph);
+					}
+				}
 
 				if (bAddNewParagraph !== false || !oThis.oCurPar || bPresentation) {
 					let addedPar = oPar.Copy();
@@ -13258,33 +13323,13 @@ PasteProcessor.prototype =
 					bAddParagraph = true;
 				}
 				if ("a" === sChildNodeName && null != oHyperlink) {
+					if (oHyperlink !== oThis.oCurHyperlink) {
+						oHyperlink = oThis.oCurHyperlink;
+						oHyperlink.SetParagraph(oThis.oCurPar);
+					}
 					oThis.oCurHyperlink = oOldHyperlink;
 					oThis.oCurHyperlinkContentPos = oOldHyperlinkContentPos;
-					if (oHyperlink.Content.length > 0) {
-						if (oThis.pasteInPresentationShape) {
-							var TextPr = new CTextPr();
-							TextPr.Unifill = AscFormat.CreateUniFillSchemeColorWidthTint(11, 0);
-							TextPr.Underline = true;
-							oHyperlink.Apply_TextPr(TextPr, undefined, true);
-						}
-
-						//set rStyle
-						if (oHyperlink.Content && oHyperlink.Content.length && oHyperlink.Paragraph.bFromDocument) {
-							if (oThis.oLogicDocument && oThis.oLogicDocument.Styles &&
-								oThis.oLogicDocument.Styles.Default && oThis.oLogicDocument.Styles.Default.Hyperlink &&
-								oThis.oLogicDocument.Styles.Style) {
-								var hyperLinkStyle = oThis.oLogicDocument.Styles.Default.Hyperlink;
-
-								for (var k = 0; k < oHyperlink.Content.length; k++) {
-									if (oHyperlink.Content[k].Type === para_Run) {
-										oHyperlink.Content[k].Set_RStyle(hyperLinkStyle);
-									}
-								}
-							}
-						}
-
-						oThis._AddToParagraph(oHyperlink);
-					}
+					oThis._CommitHyperlinkToParagraph(oHyperlink);
 				}
 			}
 		};
@@ -13303,13 +13348,13 @@ PasteProcessor.prototype =
 				oThis.aContent = oThis.aContentForNotes;
 	
 				// Fill footnote content
-				if (oThis.AddedFootEndNotes[node.id]) {
+				const note = oThis.AddedFootEndNotes[node.id];
+				if (note) {
 					for (var i = 0; i < tmp.length; i++) {
-						if (i === 0) {
-							oThis.AddedFootEndNotes[node.id].Content[0].Concat(tmp[i], false)
-						}
-						else {
-							oThis.AddedFootEndNotes[node.id].Content.push(tmp[i]);
+						if (i === 0 && tmp[i].IsParagraph()) {
+							note.Content[0].Concat(tmp[i], false);
+						} else {
+							note.PushToContent(tmp[i], false);
 						}
 					}
 					// Remove footnote from PasteProcessor after adding content to it
@@ -13370,7 +13415,6 @@ PasteProcessor.prototype =
 		// Change content if footnote content starts
 		startExecuteNotes();
 
-		var bPresentation = !PasteElementsId.g_bIsDocumentCopyPaste;
         var oShapeContent;
         var shape;
 		if (bPresentation) {
@@ -13445,11 +13489,28 @@ PasteProcessor.prototype =
 				}
 			}
 
-			if ("w:sdt" === sNodeName && this.pasteInExcel !== true && this.pasteInPresentationShape !== true) {
-				//CBlockLevelSdt
+			const isWordSdt = parseWordSdt && "w:sdt" === sNodeName;
+			const isBlockLevelSdt = isWordSdt && this._isBlockLevelSdtNode(node);
+			if (isWordSdt && (parseWordBlockSdt || !isBlockLevelSdt)) {
+				if (isBlockLevelSdt) {
+					const hyperlink = this.oCurHyperlink;
+					if (hyperlink && hyperlink.Content.length) {
+						this.oCurHyperlink = null;
+						hyperlink.SetParagraph(this.oCurPar);
+						this._CommitHyperlinkToParagraph(hyperlink);
+						this.oCurHyperlink = new ParaHyperlink();
+						this.oCurHyperlink.Set_Value(hyperlink.GetValue());
+						this.oCurHyperlink.SetToolTip(hyperlink.ToolTip);
+						this.oCurHyperlinkContentPos = 0;
+					}
+					this._ExecuteBlockLevelStd(node, pPr);
+					return true;
+				}
 				bAddParagraph = this._Decide_AddParagraph(node, pPr, bAddParagraph);
 				this._ExecuteBlockLevelStd(node, pPr);
-				this._Set_Run_Pr(this.oCurRun.Pr.Copy());
+				if (this.oCurRun && this.oCurRun.Pr && this.oCurRun.Pr.Copy) {
+					this._Set_Run_Pr(this.oCurRun.Pr.Copy());
+				}
 				return bAddParagraph;
 			}
 

@@ -45,7 +45,8 @@
 	 */
 	function CRunFootnoteRef(Footnote)
 	{
-		AscWord.CRunFootnoteReference.call(this, Footnote);
+		AscWord.CRunFootnoteReference.call(this, null);
+		this.Footnote = Footnote instanceof CFootEndnote ? Footnote : null;
 	}
 	CRunFootnoteRef.prototype = Object.create(AscWord.CRunFootnoteReference.prototype);
 	CRunFootnoteRef.prototype.constructor = CRunFootnoteRef;
@@ -72,12 +73,17 @@
 				}
 			}
 		}
-		return new CRunFootnoteRef(oFootnote);
+		var oCopy = new CRunFootnoteRef(oFootnote);
+		if (!this.Footnote && typeof this.ClipboardText === 'string')
+			oCopy.ClipboardText = this.ClipboardText;
+		else if (oFootnote instanceof CFootEndnote)
+			oCopy.ClipboardText = this.private_GetString();
+		return oCopy;
 	};
 	CRunFootnoteRef.prototype.UpdateNumber = function(oFootnote)
 	{
-		this.Footnote = oFootnote;
-		if (this.Footnote && this.Footnote instanceof CFootEndnote)
+		this.Footnote = oFootnote instanceof CFootEndnote ? oFootnote : null;
+		if (this.Footnote)
 		{
 			this.Number    = this.Footnote.GetNumber();
 			this.NumFormat = this.Footnote.GetReferenceSectPr().GetFootnoteNumFormat();

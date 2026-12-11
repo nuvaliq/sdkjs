@@ -309,8 +309,16 @@
 			return this.m_oFont;
 		},
 
+		CheckActiveFont : function()
+		{
+			// Without an active face the metrics below are unavailable: report the rejected font instead of failing on null.
+			if (!this.m_oManager.m_pFont)
+				AscFonts.ReportUnusableTextFont(this.m_oLastFont.SetUpName);
+		},
+
 		Measure : function(text)
 		{
+			this.CheckActiveFont();
 			var Width  = 0;
 			var Height = 0;
 
@@ -327,6 +335,7 @@
 		},
 		Measure2 : function(text)
 		{
+			this.CheckActiveFont();
 			var Width  = 0;
 
 			var _code = text.charCodeAt(0);
@@ -361,6 +370,7 @@
 
 		MeasureCode : function(lUnicode)
 		{
+			this.CheckActiveFont();
 			var Width  = 0;
 			var Height = 0;
 
@@ -376,6 +386,7 @@
 		},
 		Measure2Code : function(lUnicode)
 		{
+			this.CheckActiveFont();
 			var Width  = 0;
 
 			if (null != this.LastFontOriginInfo.Replace)
@@ -409,6 +420,7 @@
 		
 		GetBBox : function(gid)
 		{
+			this.CheckActiveFont();
 			let _stringGID = false;//this.m_oManager.GetStringGID();
 			this.m_oManager.SetStringGID(true);
 			let temp = this.m_oManager.MeasureChar(gid);

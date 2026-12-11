@@ -166,6 +166,7 @@
 		// Variable indicating whether we sent document open completion
 		this.isDocumentLoadComplete = false;
 		this.documentLoadGeneration = 0;
+		this._networkOpenState = null;
 		this.wopiRefreshRequestId = 0;
 		this.activeFontLoadAction = null;
 		this.activeImageLoadAction = null;
@@ -338,9 +339,14 @@
 		 * @param {string} errorMsg - Error message  
 		 * @param {string} url - Script URL where error occurred (optional)
 		 * @param {string} stack - Error stack trace (optional, used when url is not available)
+		 * @param {Error} [error] - Original exception, if available
 		 * @returns {boolean} True if error should be handled by SDK
 		 */
-		const shouldHandleError = function(errorMsg, url, stack) {
+		const shouldHandleError = function(errorMsg, url, stack, error) {
+			// A rejected face was already logged at its source, even if layout caught the exception.
+			if (error && error["fontLoadErrorReported"])
+				return false;
+
 			// Browser extension schemes to ignore
 			const extensionSchemes = ['chrome-extension://', 'moz-extension://', 'safari-extension://', 'ms-browser-extension://'];
 			
@@ -383,7 +389,25 @@
 			return true;
 		};
 
-		const sendUnhandledError  = function(errorMsg, url, lineNumber, column, stack) {
+		// Keep collecting diagnostics after a critical font error until another document loads.
+		const shouldNotifyEditor = function(error) {
+			return !(error && error["fontLoadErrorReported"]) && t["fontFaceErrorGeneration"] !== (t.documentLoadGeneration || 0);
+		};
+
+		const maxFollowUpLogs = 3;
+		let followUpGeneration;
+		let followUpCount = 0;
+		const sendUnhandledError = function(errorMsg, url, lineNumber, column, stack, notifyEditor) {
+			if (!notifyEditor) {
+				const generation = t.documentLoadGeneration || 0;
+				if (followUpGeneration !== generation) {
+					followUpGeneration = generation;
+					followUpCount = 0;
+				}
+				if (followUpCount >= maxFollowUpLogs)
+					return;
+				followUpCount++;
+			}
 			let editorInfo = t.getEditorErrorInfo();
 			let memoryInfo = AscCommon.getMemoryInfo();
 			lineNumber = undefined !== lineNumber ? lineNumber : "";
@@ -395,7 +419,7 @@
 				(memoryInfo ? '\n performance.memory: ' + memoryInfo : "") +
 				'\n StackTrace: ' + (stack || "");
 			AscCommon.sendClientLog("error", "changesError: " + msg, t);
-			if (t.isLoadFullApi ) {
+			if (notifyEditor && t.isLoadFullApi) {
 				if(t.isDocumentLoadComplete) {
 					//todo disconnect and downloadAs ability
 					t.sendEvent("asc_onError", Asc.c_oAscError.ID.EditingError, c_oAscError.Level.NoCritical);
@@ -412,16 +436,18 @@
 		}
 		var oldOnunhandledrejection = window.onunhandledrejection;
 		window.onunhandledrejection = function(errorEvent) {
-			//send only first error to reduce number of requests. also following error may be consequences of first
-			window.onunhandledrejection = oldOnunhandledrejection;
-			const errorMsg = errorEvent.reason.message || errorEvent.reason;
-			const stack = errorEvent.reason.stack || "";
-			console.error(errorEvent.reason);
-			
-			if (shouldHandleError(errorMsg, undefined, stack)) {
-				sendUnhandledError(errorMsg, undefined, undefined, undefined, stack);
+			const reason = errorEvent.reason;
+			const notifyEditor = shouldNotifyEditor(reason);
+			if (notifyEditor) {
+				window.onunhandledrejection = oldOnunhandledrejection;
+				console.error(reason);
 			}
-			
+			const errorMsg = (reason && reason.message) || reason;
+			const stack = (reason && reason.stack) || "";
+			if (shouldHandleError(errorMsg, undefined, stack, reason)) {
+				sendUnhandledError(errorMsg, undefined, undefined, undefined, stack, notifyEditor);
+			}
+
 			if (oldOnunhandledrejection) {
 				return oldOnunhandledrejection.apply(this, arguments);
 			} else {
@@ -430,12 +456,13 @@
 		}
 		var oldOnError = window.onerror;
 		window.onerror = function(errorMsg, url, lineNumber, column, errorObj) {
-			//send only first error to reduce number of requests. also following error may be consequences of first
-			window.onerror = oldOnError;
+			const notifyEditor = shouldNotifyEditor(errorObj);
+			if (notifyEditor)
+				window.onerror = oldOnError;
 			const stack = errorObj ? errorObj.stack : "";
 			
-			if (shouldHandleError(errorMsg, url, stack)) {
-				sendUnhandledError(errorMsg, url, lineNumber, column, stack);
+			if (shouldHandleError(errorMsg, url, stack, errorObj)) {
+				sendUnhandledError(errorMsg, url, lineNumber, column, stack, notifyEditor);
 			}
 			
 			if (oldOnError) {
@@ -717,7 +744,7 @@
 	{
 
 	};
-	baseEditorsApi.prototype.asc_setDocInfo                  = function(oDocInfo)
+	baseEditorsApi.prototype.asc_setDocInfo                  = function(oDocInfo, resetEditEvidence, retirePreviousRoom)
 	{
 		if (this._isFullSdkLoadFailed)
 			return;
@@ -750,8 +777,11 @@
 			this.User.setFirstName(this.DocInfo.get_FirstName());
 			this.User.setLastName(this.DocInfo.get_LastName());
 
-			// so that versionHistory has one documentId for auth and open
-			this.CoAuthoringApi.setDocId(this.documentId);
+			// Keep the room key on a connection that is about to be retired.
+			if (!retirePreviousRoom) {
+				// so that versionHistory has one documentId for auth and open
+				this.CoAuthoringApi.setDocId(this.documentId, resetEditEvidence);
+			}
 
 			if (this.DocInfo.get_Wopi())
 			{
@@ -1609,23 +1639,44 @@
 	baseEditorsApi.prototype._onOpenCommand                      = function(data)
 	{
 		var t = this;
+		var coApi = this.CoAuthoringApi;
 		var loadGeneration = this.documentLoadGeneration || 0;
+		var state = this._networkOpenState;
+		var openState = state && state.coApi === coApi && state.generation === loadGeneration &&
+			state.phase === 'downloading' ? state : null;
+		var isCurrentLoad = function () {
+			return t.CoAuthoringApi === coApi && (t.documentLoadGeneration || 0) === loadGeneration &&
+				!t._ignoreCurrentConnectionLoadEvents && !t.isDocumentLoadComplete;
+		};
+		var ownsDownload = function () {
+			return isCurrentLoad() && (!openState ||
+				(t._networkOpenState === openState && openState.phase === 'downloading'));
+		};
 		let perfStart = performance.now();
 		AscCommon.openFileCommand(this.documentId, data, this.documentUrlChanges, this.documentTokenChanges, AscCommon.c_oSerFormat.Signature, function(error, result)
 		{
-			if ((t.documentLoadGeneration || 0) !== loadGeneration)
+			if (!ownsDownload())
 			{
 				return;
 			}
 			let perfEnd = performance.now();
 			AscCommon.sendClientLog("debug", AscCommon.getClientInfoString("onDownloadFile", perfEnd - perfStart), t);
+			if (!ownsDownload())
+				return;
 			if (c_oAscError.ID.No !== error)
 			{
-				if (!t.isDocumentLoadComplete)
-					t._finishPluginQueuePause(false);
+				if (openState)
+					t._networkOpenState = null;
+				t._finishPluginQueuePause(false);
+				var currentState = t._networkOpenState;
+				if (!isCurrentLoad() ||
+					(currentState && currentState.coApi === coApi && currentState.generation === loadGeneration))
+					return;
 				t.sendEvent("asc_onError", error, c_oAscError.Level.Critical);
 				return;
 			}
+			if (openState)
+				openState.phase = 'accepted';
 			t.onEndLoadFile(result);
 		});
 	};
@@ -2390,6 +2441,7 @@
 			if (AscCommon.c_oCloseCode.quiet === opt_closeCode) {
 				return;
 			}
+			t.sendEvent('asc_onB24Disconnect', null != opt_closeCode ? opt_closeCode : null);
 			let refreshWaitAction = (t.ServerIdWaitAction && t.ServerIdWaitAction[1] === Asc.c_oAscAsyncAction.RefreshFile) ? t.ServerIdWaitAction : null;
 			let isSessionIdleDisconnect = AscCommon.c_oCloseCode.sessionIdle === opt_closeCode;
 			let allowRefresh = [c_oCloseCode.updateVersion, c_oCloseCode.noCache, c_oCloseCode.restore, c_oCloseCode.quiet];
@@ -2443,11 +2495,18 @@
 				}
 			}
 		};
+		this.CoAuthoringApi.onEditEvidence = function(evidence) {
+			if (this === t.CoAuthoringApi && (evidence['state'] === 'unknown' || evidence['editorKey'] === t.documentId)) {
+				t.sendEvent('asc_onB24EditEvidence', evidence);
+			}
+		};
 		this.CoAuthoringApi.onDocumentOpen = function (inputWrap) {
 			if (this !== t.CoAuthoringApi) {
 				return;
 			}
-			if (t.isOpenedFrameEditor) {
+			var input = inputWrap ? inputWrap["data"] : undefined;
+			var isOpenLifecycle = input && (input["type"] === 'open' || input["type"] === 'reopen');
+			if (t.isOpenedFrameEditor && inputWrap && !isOpenLifecycle) {
 				const oSentInformation = {
 					"type": c_oAscFrameDataType.GetLoadedImages,
 					"information": {
@@ -2461,70 +2520,150 @@
 				if (t.fCurCallback) {
 					var curCryptCallback = t.fCurCallback;
 					t.fCurCallback = null;
-					curCryptCallback(inputWrap ? inputWrap["data"] : undefined);
+					curCryptCallback(input);
 				}
 				return;
 			}
-			if (inputWrap["data"]) {
-				var input = inputWrap["data"];
+			if (input) {
 				switch (input["type"]) {
 					case 'reopen':
 					case 'open':
 						if (t._ignoreCurrentConnectionLoadEvents) {
 							return;
 						}
+						var coApi = this;
+						var generation = t.documentLoadGeneration || 0;
+						var state = t._networkOpenState;
+						var hasCycleState = !!(state && state.coApi === coApi && state.generation === generation);
+						var phase = hasCycleState ? state.phase : 'idle';
+						var hasHandledUpdate = !!(hasCycleState && state.confirmedUpdate);
+						var isUpdateRequired = input["status"] === 'updateversion' && !t.getViewMode();
+						if (phase === 'refreshing') {
+							return;
+						}
+						if (t.isDocumentLoadComplete || phase === 'accepted') {
+							if (!isUpdateRequired || hasHandledUpdate) {
+								return;
+							}
+						}
+						var isCurrentConnection = function () {
+							return t.CoAuthoringApi === coApi && (t.documentLoadGeneration || 0) === generation &&
+								!t._ignoreCurrentConnectionLoadEvents;
+						};
+						var isCurrentLoad = function () {
+							return isCurrentConnection() && !t.isDocumentLoadComplete;
+						};
+						var reportIdleError = function (error) {
+							if (phase !== 'idle' || t.isDocumentLoadComplete)
+								return;
+							t._finishPluginQueuePause(false);
+							var currentState = t._networkOpenState;
+							if (isCurrentLoad() &&
+								!(currentState && currentState.coApi === coApi && currentState.generation === generation)) {
+								t.sendEvent("asc_onError", error, c_oAscError.Level.Critical);
+							}
+						};
 						switch (input["status"]) {
 							case "updateversion":
 							case "ok":
-								//call setOpenedAt twice in case of waitAuth
-								t.setOpenedAt(input["openedAt"]);
-								var urls = input["data"];
-								AscCommon.g_oDocumentUrls.init(urls);
-								var documentUrl = urls['Editor.bin'] || urls['origin.' + t.documentFormat];
-								if (t["asc_isSupportFeature"]("ooxml") && !documentUrl) {
+								var urls = input["data"] && typeof input["data"] === 'object' ? input["data"] : null;
+								var documentUrl = urls ? urls['Editor.bin'] || urls['origin.' + t.documentFormat] : null;
+								if (urls && !documentUrl && t["asc_isSupportFeature"]("ooxml")) {
 									documentUrl = urls['origin.docx'] || urls['origin.xlsx'] || urls['origin.pptx'];
 								}
-								if (t.isUseNativeViewer && !documentUrl)
+								if (urls && !documentUrl && t.isUseNativeViewer)
 									documentUrl = urls['origin.pdf'] || urls['origin.xps'] || urls['origin.oxps'] || urls['origin.djvu'];
-								if (null != documentUrl) {
-									if ('ok' === input["status"] || t.getViewMode()) {
-										t._onOpenCommand(documentUrl);
-									} else if (t.canRefreshFile()) {
-										t.endOpenAction();
-										t.onRefreshFile();
-									} else {
-										var loadGeneration = t.documentLoadGeneration || 0;
-										t.sendEvent("asc_onDocumentUpdateVersion", function () {
-											if ((t.documentLoadGeneration || 0) !== loadGeneration) {
-												return;
-											}
-											if (t.isRefreshInProgress || (t.ServerIdWaitAction && t.ServerIdWaitAction[1] === Asc.c_oAscAsyncAction.RefreshFile)) {
-												t.isRefreshInProgress = false;
-												t.endServerIdWaitAction();
-											}
-											if (t.isCoAuthoringEnable) {
-												t.asc_coAuthoringDisconnect();
-											}
-											if (!t.ServerIdWaitComplete) {
-												t.asyncServerIdEndLoaded();
-											}
-											t._onOpenCommand(documentUrl);
-										});
-									}
-								} else {
-									if (!t.isDocumentLoadComplete)
-										t._finishPluginQueuePause(false);
-									t.sendEvent("asc_onError", c_oAscError.ID.ConvertationOpenError,
-										c_oAscError.Level.Critical);
+								if (typeof documentUrl !== 'string' || !documentUrl.length) {
+									reportIdleError(c_oAscError.ID.ConvertationOpenError);
+									return;
 								}
+								var startDownload = function (openState) {
+									// Native URL registration can invoke the editor synchronously.
+									openState.phase = 'downloading';
+									t._networkOpenState = openState;
+									AscCommon.g_oDocumentUrls.init(urls);
+									if (isCurrentLoad() && t._networkOpenState === openState && openState.phase === 'downloading')
+										t._onOpenCommand(documentUrl);
+								};
+								if (isUpdateRequired) {
+									if (t.isDocumentLoadComplete && t.isDocumentModified && t.isDocumentModified()) {
+										return;
+									}
+									if (t.canRefreshFile()) {
+										if (t.isDocumentLoadComplete && t.isRefreshInProgress) {
+											return;
+										}
+										t._networkOpenState = {
+											coApi: coApi,
+											generation: generation,
+											phase: 'refreshing',
+											confirmedUpdate: true
+										};
+										t.onRefreshFile();
+										return;
+									}
+									if (phase === 'confirming' || hasHandledUpdate) {
+										return;
+									}
+									var alreadyAccepted = Boolean(phase === 'accepted' || t.isDocumentLoadComplete);
+									var confirmPhase = alreadyAccepted ? 'accepted' : 'confirming';
+									var confirmState = {
+										coApi: coApi,
+										generation: generation,
+										phase: confirmPhase,
+										confirmedUpdate: true
+									};
+									t._networkOpenState = confirmState;
+									var ownsConfirmation = function () {
+										return (alreadyAccepted ? isCurrentConnection() : isCurrentLoad()) &&
+											t._networkOpenState === confirmState &&
+											confirmState.phase === confirmPhase;
+									};
+									var called = false;
+									t.sendEvent("asc_onDocumentUpdateVersion", function () {
+										if (called)
+											return;
+										called = true;
+										if (!ownsConfirmation())
+											return;
+										if (t.isRefreshInProgress || (t.ServerIdWaitAction && t.ServerIdWaitAction[1] === Asc.c_oAscAsyncAction.RefreshFile)) {
+											t.isRefreshInProgress = false;
+											t.endServerIdWaitAction();
+											if (!ownsConfirmation())
+												return;
+										}
+										if (t.isCoAuthoringEnable) {
+											t.asc_coAuthoringDisconnect();
+											if (!ownsConfirmation())
+												return;
+										}
+										if (!t.ServerIdWaitComplete) {
+											t.asyncServerIdEndLoaded();
+										}
+										if (alreadyAccepted || !ownsConfirmation())
+											return;
+										if (undefined !== input["openedAt"] || undefined === t.openedAt)
+											t.setOpenedAt(input["openedAt"]);
+										startDownload(confirmState);
+									});
+									return;
+								}
+								if (phase !== 'idle')
+									return;
+								t.setOpenedAt(input["openedAt"]);
+								startDownload({coApi: coApi, generation: generation});
 								break;
 							case "needparams":
-								t._onNeedParams(input["data"]);
+								if (phase === 'idle')
+									t._onNeedParams(input["data"]);
 								break;
 							case "needpassword":
-								t._onNeedParams(null, true);
+								if (phase === 'idle')
+									t._onNeedParams(null, true);
 								break;
 							case "err":
+								if (phase !== 'idle')
+									break;
 								if (input["type"] === "open" && Number(input["data"]) === AscCommon.c_oAscServerError.ConvertDownload
 									&& t._requestFreshWorkingCopy(true))
 									return;
@@ -2533,11 +2672,8 @@
 									t.endOpenAction();
 									t.endServerIdWaitAction();
 								}
-								if (!t.isDocumentLoadComplete)
-									t._finishPluginQueuePause(false);
-								t.sendEvent("asc_onError",
-									AscCommon.mapAscServerErrorToAscError(parseInt(input["data"]),
-										Asc.c_oAscError.ID.ConvertationOpenError), c_oAscError.Level.Critical);
+								reportIdleError(AscCommon.mapAscServerErrorToAscError(parseInt(input["data"]),
+									Asc.c_oAscError.ID.ConvertationOpenError));
 								break;
 						}
 						break;
@@ -3616,6 +3752,8 @@
 		this._runAbortScope(function() {
 			var pendingNotifications = this._activeAbortNotifications;
 			this.documentLoadGeneration = (this.documentLoadGeneration || 0) + 1;
+			this._networkOpenState = null;
+			this.openResult = null;
 			this.wopiRefreshRequestId = (this.wopiRefreshRequestId || 0) + 1;
 			this.arrPreOpenLocksObjects = [];
 			this.isPreOpenLocks = true;
@@ -3759,7 +3897,7 @@
 			this.sync_StartAction.apply(this, this.ServerIdWaitAction);
 		}
 		this.isRefreshInProgress = true;
-		this.reopenFileWithReconnection(docInfo);
+		this.reopenFileWithReconnection(docInfo, true);
 	};
 	baseEditorsApi.prototype.canRefreshFile = function () {
 		return this.documentIsWopi || this.asc_checkNeedCallback('asc_onRequestRefreshFile');
@@ -3834,7 +3972,7 @@
 			this.sendEvent("asc_onRequestRefreshFile");
 		}
 	}
-	baseEditorsApi.prototype.reopenFileWithReconnection = function(docInfo) {
+	baseEditorsApi.prototype.reopenFileWithReconnection = function(docInfo, fromRefreshFile) {
 		if (this._isFullSdkLoadFailed)
 			return;
 		this._pausePluginQueueForRefresh();
@@ -3843,7 +3981,9 @@
 			this._abortPendingDocumentLoad(true);
 			this.endOpenAction();
 			this.endDisconnectAction();
-			this.asc_setDocInfo(docInfo);
+			const nextKey = fromRefreshFile ? docInfo.get_Id() : null;
+			const retirePreviousRoom = typeof nextKey === 'string' && nextKey !== '' && nextKey !== this.documentId;
+			this.asc_setDocInfo(docInfo, true, retirePreviousRoom);
 
 			this.openResult = null;
 			this.openFileCryptBinary = null;
@@ -3853,7 +3993,7 @@
 			this.ServerIdWaitComplete = false;
 			this.ServerImagesWaitComplete = false;
 			this.FontLoadWaitComplete = false;
-			this.CoAuthoringApi.disconnect(AscCommon.c_oCloseCode.quiet);
+			this.CoAuthoringApi.disconnect(AscCommon.c_oCloseCode.quiet, undefined, retirePreviousRoom);
 		});
 		//create new connection because new docId can be on different shard
 		this.CoAuthoringApi = new AscCommon.CDocsCoApi();
@@ -4013,14 +4153,28 @@
 	{
 		if (this._isFullSdkLoadFailed)
 			return;
+		var wasDocumentReady = this.isDocumentLoadComplete;
+		if (wasDocumentReady)
+		{
+			var pendingResult = result || this.openResult;
+			if (!pendingResult || !pendingResult.isExplicitOpen)
+			{
+				if (!this.openResult || !this.openResult.isExplicitOpen)
+					this.openResult = null;
+				return;
+			}
+		}
 		if (result)
 		{
 			this.openResult = result;
 		}
 		if (this.isLoadFullApi && this.DocInfo && this.openResult && this._isLoadedModules())
 		{
-			let editorId = AscCommon.getEditorBySignature(this.openResult.data);
-			let isNativeFormat = AscCommon.checkNativeViewerSignature(this.openResult.data);
+			var openResult = this.openResult;
+			this.openResult = null;
+			var loadGeneration = this.documentLoadGeneration || 0;
+			let editorId = AscCommon.getEditorBySignature(openResult.data);
+			let isNativeFormat = AscCommon.checkNativeViewerSignature(openResult.data);
 			if (this.isPdfEditor() ? !isNativeFormat : this.editorId !== editorId) {
 				let errorData;
 				switch (editorId) {
@@ -4036,24 +4190,30 @@
 				}
 				if (!this.isDocumentLoadComplete)
 					this._finishPluginQueuePause(false);
+				if ((this.documentLoadGeneration || 0) !== loadGeneration || (!wasDocumentReady && this.isDocumentLoadComplete))
+					return;
 				this.sendEvent("asc_onError", c_oAscError.ID.ConvertationOpenFormat, c_oAscError.Level.Critical, errorData);
 				return;
 			}
 			if (this.VersionHistory && this.VersionHistory.documentSha256) {
-				let sha256 = AscCommon.Digest.sha256(this.openResult.data, 0, this.openResult.data.length);
+				let sha256 = AscCommon.Digest.sha256(openResult.data, 0, openResult.data.length);
 				if (this.VersionHistory.documentSha256 !== AscCommon.Hex.encode(sha256) ) {
 					this.isOpenActionActive = false;
 					this.sync_EndAction(c_oAscAsyncActionType.BlockInteraction, c_oAscAsyncAction.Open);
+					if ((this.documentLoadGeneration || 0) !== loadGeneration || (!wasDocumentReady && this.isDocumentLoadComplete))
+						return;
 					if (!this.isDocumentLoadComplete)
 						this._finishPluginQueuePause(false);
+					if ((this.documentLoadGeneration || 0) !== loadGeneration || (!wasDocumentReady && this.isDocumentLoadComplete))
+						return;
 					this.sendEvent("asc_onError", c_oAscError.ID.DocumentAndChangeMismatch, c_oAscError.Level.Critical);
 					return;
 				}
 			}
 
-			this.openDocument(this.openResult);
-			this.sendEvent("asc_onDocumentPassword", ("" !== this.currentPassword));
-			this.openResult = null;
+			this.openDocument(openResult);
+			if ((this.documentLoadGeneration || 0) === loadGeneration)
+				this.sendEvent("asc_onDocumentPassword", ("" !== this.currentPassword));
 		}
 
 	};
@@ -6567,6 +6727,8 @@
 		if (this._isFullSdkLoadFailed)
 			return;
 		let file = new AscCommon.OpenFileResult();
+		// The host can explicitly supply new bytes for an already open editor.
+		file.isExplicitOpen = true;
 		file.data = data;
 		file.bSerFormat = AscCommon.checkStreamSignature(file.data, AscCommon.c_oSerFormat.Signature);
 		this.onEndLoadFile(file);

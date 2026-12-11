@@ -2980,10 +2980,12 @@
 		CSchemeColor.prototype.type = c_oAscColor.COLOR_TYPE_SCHEME;
 		CSchemeColor.prototype.check = function (theme, colorMap) {
 			var RGBA, colors = theme.themeElements.clrScheme.colors;
-			if (colorMap[this.id] != null && colors[colorMap[this.id]] != null)
-				RGBA = colors[colorMap[this.id]].color.RGBA;
-			else if (colors[this.id] != null)
-				RGBA = colors[this.id].color.RGBA;
+			var mapped = colors[colorMap[this.id]];
+			var direct = colors[this.id];
+			if (mapped && mapped.color)
+				RGBA = mapped.color.RGBA;
+			else if (direct && direct.color)
+				RGBA = direct.color.RGBA;
 			if (!RGBA) {
 				RGBA = {R: 0, G: 0, B: 0, A: 255};
 			}
@@ -9634,6 +9636,18 @@
 		}
 
 		InitClass(ClrScheme, CBaseNoIdObject, 0);
+		ClrScheme.prototype.fillMissingColors = function () {
+			for (const index of Object.values(CLR_IDX_MAP)) {
+				const color = this.colors[index];
+				if (!color || !color.color) {
+					this.colors[index] = GetDefaultTheme().themeElements.clrScheme.colors[index].createDuplicate();
+				}
+			}
+		};
+		ClrScheme.prototype.fromXml = function (reader, skipFirstNode) {
+			CBaseNoIdObject.prototype.fromXml.call(this, reader, skipFirstNode);
+			this.fillMissingColors();
+		};
 		ClrScheme.prototype.isIdentical = function (clrScheme) {
 			if (!(clrScheme instanceof ClrScheme)) {
 				return false;
@@ -10624,7 +10638,9 @@
 			}
 			var nIndex = AscCommon.getIndexColorSchemeInArray(aExtraAscClrSchemes, oNewAscColorScheme);
 			if (nIndex > -1) {
-				this.removeExtraClrScheme(nIndex);
+				const selectedScheme = aExtraAscClrSchemes[nIndex].scheme;
+				const extraIndex = this.extraClrSchemeLst.findIndex(extra => extra.clrScheme === selectedScheme);
+				this.removeExtraClrScheme(extraIndex);
 			}
 		};
 		CTheme.prototype.getExtraAscColorSchemes = function () {
@@ -10634,6 +10650,9 @@
 			var _count = _extra.length;
 			for (var i = 0; i < _count; ++i) {
 				var _scheme = _extra[i].clrScheme;
+				if (!_scheme) {
+					continue;
+				}
 				asc_color_scheme = AscCommon.getAscColorScheme(_scheme, this);
 				aCustomSchemes.push(asc_color_scheme);
 			}

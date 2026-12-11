@@ -1650,7 +1650,7 @@ function CBinaryFileWriter()
     };
     this.WriteExtraClrScheme = function(extraScheme)
     {
-        oThis.WriteRecord1(0, extraScheme.clrScheme, oThis.WriteClrScheme);
+        oThis.WriteRecord2(0, extraScheme.clrScheme, oThis.WriteClrScheme);
         oThis.WriteRecord2(1, extraScheme.clrMap, oThis.WriteClrMap);
     };
     this.WriteCSld = function(cSld)

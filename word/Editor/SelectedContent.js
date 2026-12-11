@@ -212,7 +212,7 @@
 
 		return (oRun.IsMathRun() ? this.CanConvertToMath() : true);
 	};
-	CSelectedContent.prototype.Insert = function(oAnchorPos, isSelect)
+	CSelectedContent.prototype.Insert = function(oAnchorPos, isSelect, isCopy)
 	{
 		if (!this.CanInsert(oAnchorPos))
 			return false;
@@ -220,6 +220,8 @@
 		let oParagraph     = oAnchorPos.Paragraph;
 		let oDocContent    = oParagraph.GetParent();
 		let oLogicDocument = oParagraph.GetLogicDocument();
+		if (isCopy !== false)
+			this.private_PrepareNoteRefsForInsert(oDocContent);
 
 		this.LogicDocument = oLogicDocument; // Может быть не задан (например при вставке в формулу в таблицах)
 		this.IsPresentationContent = !oParagraph.bFromDocument;
@@ -295,6 +297,40 @@
 		}
 
 		return true;
+	};
+	CSelectedContent.prototype.private_PrepareNoteRefsForInsert = function(oDocContent)
+	{
+		let oTopDocument = oDocContent.GetTopDocumentContent();
+		let oDestinationNote = oTopDocument instanceof CFootEndnote ? oTopDocument : null;
+		for (let nElement = 0; nElement < this.Elements.length; ++nElement)
+		{
+			let aParagraphs = this.Elements[nElement].Element.GetAllParagraphs();
+			for (let nParagraph = 0; nParagraph < aParagraphs.length; ++nParagraph)
+			{
+				aParagraphs[nParagraph].CheckRunContent(function(oRun)
+				{
+					for (let nPos = oRun.GetElementsCount() - 1; nPos >= 0; --nPos)
+					{
+						let oItem = oRun.GetElement(nPos);
+						if (oItem.Type !== para_FootnoteRef && oItem.Type !== para_EndnoteRef)
+							continue;
+
+						if (oDestinationNote)
+						{
+							if ((oItem.Type === para_EndnoteRef) === oDestinationNote.IsEndnote())
+								oItem.Footnote = oDestinationNote;
+							continue;
+						}
+
+						let sText = oItem.ClipboardText;
+						oRun.RemoveFromContent(nPos, 1);
+						if (typeof sText === 'string')
+							oRun.AddText(sText, nPos);
+					}
+					return false;
+				});
+			}
+		}
 	};
 	CSelectedContent.prototype.ReplaceContent = function(oDocContent, isSelect)
 	{

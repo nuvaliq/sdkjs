@@ -29,27 +29,41 @@ function docInfoClass() {
 }
 function connection() {
     let options;
+    const messages = [];
+    const timers = new Map();
+    let nextTimer = 0;
     const common = {
-        ConnectionState: {None: 0}, c_oEditorId: {Spreadsheet: 1, Presentation: 2},
-        c_oCloseCode: {}, c_oAscServerCommandErrors: {}, c_oAscForceSaveTypes: {},
+        getUserColorById: () => 0,
         getBaseUrlPathname: () => '/web-apps/apps/presentationeditor/main/',
-        getSocketIO: () => value => { options = value; return {auth: value.auth, on() {}, io: {on() {}}}; }
+        getSocketIO: () => value => {
+            options = value;
+            const events = new Map();
+            return {
+                auth: value.auth, io: {on() {}}, connected: true,
+                on(name, callback) { events.set(name, callback); },
+                emit(name, data) { if (name === 'message') messages.push(data); },
+                receive(name, data) { events.get(name)(data); },
+                disconnect() { this.receive('disconnect', 'io client disconnect'); }
+            };
+        }
     };
     const Asc = {editor: {isPdfEditor: () => false}};
-    vm.runInNewContext(source('common/docscoapi.js'), {window: {Asc, AscCommon: common}, Asc, AscCommon: common, performance: {now: () => 0}});
+    const window = {Asc, AscCommon: common, atob, setTimeout: callback => { timers.set(++nextTimer, callback); return nextTimer; }};
+    const globals = {window, Asc, AscCommon: common, setTimeout: window.setTimeout, clearTimeout: id => timers.delete(id), performance: {now: () => 0}};
+    vm.runInNewContext(source('common/docscoapicommon.js') + '\n' + source('common/docscoapi.js'), globals);
     const wrapper = new common.CDocsCoApi();
     const api = wrapper._CoAuthoringApi;
-    function init(token, type, editor = 2) {
+    function init(token, type, editor = 2, target = api, editorKey = 'test-document', mode = 'view') {
         const info = {
-            get_Mode: () => 'view', get_Permissions: () => ({edit: false}), get_Lang: () => 'en',
+            get_Mode: () => mode, get_Permissions: () => ({edit: mode === 'edit'}), get_Lang: () => 'en',
             get_Token: () => token, get_Encrypted: () => false, get_IsWebOpening: () => false,
             get_IsAnonymousUser: () => false, asc_getCoEditingMode: () => undefined
         };
         if (type !== undefined) info.get_TokenType = () => type;
         const user = {asc_getId: () => 'test', asc_getUserName: () => 'Test', asc_getFirstName: () => '', asc_getLastName: () => ''};
-        api.init(user, 'test-document', null, 'service-token', editor, 0, info);
+        target.init(user, editorKey, null, 'service-token', editor, 0, info);
         return options;
     }
-    return {api, wrapper, init};
+    return {api, wrapper, init, messages, timers, globals};
 }
 module.exports = {source, method, docInfoClass, connection};

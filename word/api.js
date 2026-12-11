@@ -2408,6 +2408,40 @@ background-repeat: no-repeat;\
 		}
 	};
 
+	function isLegacyNoteMarkerOnlyPaste(oLogicDocument, format, data)
+	{
+		var sWordBinary = null;
+		if (format === AscCommon.c_oAscClipboardDataFormat.Internal
+			&& typeof data === 'string' && data.indexOf('docData;') === 0)
+		{
+			sWordBinary = data.slice('docData;'.length);
+		}
+		else if (format === AscCommon.c_oAscClipboardDataFormat.HtmlElement && data)
+		{
+			var sClass = AscCommon.searchBinaryClass(data);
+			if (sClass)
+			{
+				var aClasses = sClass.split(/\s+/);
+				for (var nClass = 0; nClass < aClasses.length; ++nClass)
+				{
+					if (aClasses[nClass].indexOf('docData;') === 0)
+					{
+						sWordBinary = aClasses[nClass].slice('docData;'.length);
+						break;
+					}
+				}
+			}
+		}
+		if (!sWordBinary)
+			return false;
+
+		var oCurrentParagraph = oLogicDocument.GetCurrentParagraph(false, false, {FirstInSelection : true});
+		var oParent = oCurrentParagraph && oCurrentParagraph.GetParent();
+		var oTopDocument = oParent && oParent.GetTopDocumentContent();
+		return !(oTopDocument instanceof AscCommonWord.CFootEndnote)
+			&& AscCommonWord.IsLegacyNoteMarkerOnlyCopy(sWordBinary);
+	}
+
 	asc_docs_api.prototype.asc_PasteData = function(_format, data1, data2, text_data, useCurrentPoint, callback, checkLocks, rejectCallback)
 	{
 		if (AscCommon.CollaborativeEditing.Get_GlobalLock())
@@ -2446,6 +2480,11 @@ background-repeat: no-repeat;\
 		}
 		else
 		{
+			if (isLegacyNoteMarkerOnlyPaste(_logicDoc, _format, data1))
+			{
+				callback && callback(false);
+				return;
+			}
 			window['AscCommon'].g_specialPasteHelper.Paste_Process_Start(arguments[5]);
 
 			if (!useCurrentPoint)
@@ -2489,6 +2528,11 @@ background-repeat: no-repeat;\
 		if (false === _logicDoc.Document_Is_SelectionLocked(changestype_Paragraph_Content, null, true, false))
 		{
 			let doPaste = function () {
+				let specialPasteData = window['AscCommon'].g_specialPasteHelper.specialPasteData;
+				if (props !== Asc.c_oSpecialPasteProps.picture
+					&& isLegacyNoteMarkerOnlyPaste(_logicDoc, specialPasteData._format, specialPasteData.data1))
+					return;
+
 				if (props === Asc.c_oSpecialPasteProps.picture) {
 					let specialPasteHelper = window['AscCommon'].g_specialPasteHelper;
 					let specialPasteData = specialPasteHelper.specialPasteData;

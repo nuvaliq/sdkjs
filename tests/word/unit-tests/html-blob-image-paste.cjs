@@ -72,6 +72,7 @@ function runtime(urls, options = {}) {
 	context.AscCommon = {
 		c_oEditorId: { Word: 1, Spreadsheet: 2 },
 		c_oAscClipboardDataFormat: { HtmlElement: 1 }, checkOnlyOneImage: () => false,
+		searchBinaryClass: () => null,
 		CollaborativeEditing: { Get_GlobalLock: () => false },
 		g_oDocumentUrls: documentUrls, g_specialPasteHelper: helper,
 		g_clipboardBase: { PasteFlag: true },
@@ -95,7 +96,10 @@ function runtime(urls, options = {}) {
 	for (const name of ['Paste_Process_Start', 'Paste_Process_End']) {
 		helper[name] = vm.runInContext('(' + method(clipboardSource, name) + ')', context);
 	}
-	api.asc_PasteData = vm.runInContext('(' + apiMethod(wordSource, 'asc_docs_api', 'asc_PasteData') + ')', context);
+	const pastePreflight = wordSource.slice(wordSource.indexOf('function isLegacyNoteMarkerOnlyPaste('),
+		wordSource.indexOf('asc_docs_api.prototype.asc_PasteData ='));
+	api.asc_PasteData = vm.runInContext(pastePreflight
+		+ '(' + apiMethod(wordSource, 'asc_docs_api', 'asc_PasteData') + ')', context);
 	const node = {};
 	const processor = {
 		api, oImages: Object.fromEntries(urls.map(url => [url, url])), bUploadImage: true,

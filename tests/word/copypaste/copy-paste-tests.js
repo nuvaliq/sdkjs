@@ -2835,6 +2835,1585 @@ $(function () {
 	// 	done();
 	// });
 
+	QUnit.module("HTML content control paste", function (hooks) {
+		let prepareRecursive;
+		hooks.beforeEach(function () {
+			prepareRecursive = AscCommon.PasteProcessor.prototype._Prepeare_recursive;
+			AscCommon.PasteProcessor.prototype._Prepeare_recursive = oldPrepeare_recursive;
+		});
+		hooks.afterEach(function () {
+			AscCommon.PasteProcessor.prototype._Prepeare_recursive = prepareRecursive;
+		});
+
+		async function pasteHtml(html) {
+			const element = document.createElement("div");
+			element.innerHTML = html;
+			document.body.appendChild(element);
+			const result = {ok: false, calls: 0};
+			try {
+				await new Promise((resolve, reject) => {
+					AscTest.Editor.asc_PasteData(
+						AscCommon.c_oAscClipboardDataFormat.HtmlElement,
+						element, undefined, undefined, undefined,
+						(success) => {
+							result.ok = success;
+							result.calls++;
+							resolve();
+						},
+						undefined,
+						() => reject(new Error("HTML paste was rejected"))
+					);
+				});
+				return result;
+			} finally {
+				element.remove();
+			}
+		}
+
+		async function withFormsDisabled(fn) {
+			const addons = window.Asc.Addons;
+			if (!addons)
+				return fn();
+
+			const forms = addons.forms;
+			try {
+				addons.forms = false;
+				return await fn();
+			} finally {
+				addons.forms = forms;
+			}
+		}
+
+		async function pasteIntoEmptyDocument(assert, html) {
+			initDocument();
+			assert.deepEqual(await pasteHtml(html), {ok: true, calls: 1}, "HTML paste completes once");
+			return logicDocument.GetAllContentControls();
+		}
+
+		function paragraphText(paragraph) {
+			return paragraph.GetText({ParaSeparator: "", TableCellSeparator: "", TableRowSeparator: "", NewLineSeparator: "\n"});
+		}
+
+		function assertBlock(assert, control, title, paragraphs) {
+			assert.ok(control instanceof CBlockLevelSdt, "Block content control");
+			if (!(control instanceof CBlockLevelSdt))
+				return;
+
+			if (title !== undefined)
+				assert.strictEqual(control.GetAlias(), title);
+			assert.deepEqual(control.Content.GetAllParagraphs().map(paragraphText), paragraphs);
+		}
+
+		QUnit.test("pastes ordinary content controls without extra paragraphs", async function (assert) {
+			for (const markup of [
+				'<w:Sdt Title="Block"><p>Text</p><p>Second paragraph</p></w:Sdt>',
+				'<div>\n  <w:Sdt Title="Block"><p>Text</p><p>Second paragraph</p>\n  </w:Sdt>\n  </div>',
+				'<w:Sdt Title="Block"><w:TextForm MaxCharacters="2"></w:TextForm><p>Text</p><p>Second paragraph</p></w:Sdt>'
+			]) {
+				const controls = await pasteIntoEmptyDocument(assert, markup);
+				assert.strictEqual(controls.length, 1);
+				assertBlock(assert, controls[0], "Block", ["Text", "Second paragraph"]);
+				assert.strictEqual(logicDocument.Content[0], controls[0]);
+				assert.strictEqual(logicDocument.Content.length, 2, "Only the block and the document end paragraph");
+				assert.true(logicDocument.Content[1].IsEmpty());
+			}
+
+			const controls = await pasteIntoEmptyDocument(assert, '<p><w:Sdt Text="t">Text</w:Sdt></p>');
+			assert.strictEqual(controls.length, 1);
+			const [control] = controls;
+			assert.ok(control instanceof CInlineLevelSdt);
+			assert.false(control.IsForm());
+			assert.false(control.IsTextForm());
+			assert.strictEqual(control.GetInnerText(), "Text");
+		});
+
+		QUnit.test("preserves document order around block content controls", async function (assert) {
+			const block = '<w:Sdt Title="Block"><p>Inside</p></w:Sdt>';
+			for (const [markup, expected] of [
+				["<p>First</p>" + block, ["First", ["Inside"], ""]],
+				[block + " <p>Next</p>", [["Inside"], "Next", ""]],
+				[block + "<span>After</span>", [["Inside"], "After"]],
+				["<w:Sdt><p>One</p></w:Sdt> <w:Sdt><p>Two</p></w:Sdt>", [["One"], ["Two"], ""]],
+				["<div>Before<br>" + block + "</div>", ["Before", ["Inside"], ""]],
+				["<div>Before<br>&nbsp;" + block + "</div>", ["Before\n\u00a0", ["Inside"], ""]],
+				['<div>Before<br style="mso-special-character:line-break">' + block + "</div>", ["Before\n", ["Inside"], ""]],
+				["<div>Before<br><br>" + block + "</div>", ["Before\n", ["Inside"], ""]],
+				["<div>Before<br><br><br>" + block + "</div>", ["Before\n\n", ["Inside"], ""]]
+			]) {
+				await pasteIntoEmptyDocument(assert, markup);
+				const actual = logicDocument.Content.map(element => element instanceof CBlockLevelSdt
+					? element.Content.GetAllParagraphs().map(paragraphText)
+					: paragraphText(element));
+				assert.deepEqual(actual, expected, markup);
+			}
+
+			const controls = await pasteIntoEmptyDocument(assert,
+				'<div>Before<w:Sdt Title="Outer">\n  <w:Sdt Title="Inner"><p>Nested</p></w:Sdt></w:Sdt></div>');
+			assert.strictEqual(controls.length, 2);
+			const [outer, inner] = controls;
+			assert.strictEqual(logicDocument.Content.length, 3);
+			assert.strictEqual(paragraphText(logicDocument.Content[0]), "Before");
+			assert.strictEqual(logicDocument.Content[1], outer);
+			assert.true(logicDocument.Content[2].IsEmpty());
+			assert.strictEqual(outer.GetAlias(), "Outer");
+			assert.strictEqual(outer.Content.Content.length, 1);
+			assert.strictEqual(outer.Content.Content[0], inner, "Indentation does not add a paragraph before the nested block");
+			assertBlock(assert, inner, "Inner", ["Nested"]);
+		});
+
+		QUnit.test("keeps hyperlink text on its side of a block content control", async function (assert) {
+			const controls = await pasteIntoEmptyDocument(assert,
+				'<a href="https://example.com/" title="Tip">Before<w:Sdt><p>First</p></w:Sdt>' +
+				'Between<w:Sdt><p>Second</p></w:Sdt>After</a>');
+			assert.strictEqual(controls.length, 2);
+			assert.strictEqual(logicDocument.Content.length, 5);
+			const [firstBlock, secondBlock] = controls;
+			const [before, first, between, second, after] = logicDocument.Content;
+			assert.strictEqual(first, firstBlock);
+			assert.strictEqual(second, secondBlock);
+			for (const [paragraph, text] of [[before, "Before"], [between, "Between"], [after, "After"]]) {
+				assert.strictEqual(paragraphText(paragraph), text);
+				const link = paragraph.Content.find(element => element instanceof ParaHyperlink);
+				assert.strictEqual(link?.GetValue(), "https://example.com/");
+				assert.strictEqual(link?.GetToolTip(), "Tip");
+			}
+		});
+
+		QUnit.test("preserves block content controls in HTML footnotes and endnotes", async function (assert) {
+			const editor = AscTest.Editor;
+			const isDocumentEditor = editor.isDocumentEditor;
+			editor.isDocumentEditor = true;
+			try {
+				for (const type of ["ftn", "edn"]) {
+					await pasteIntoEmptyDocument(assert, '<p>Text<a name="_' + type + 'ref1" href="#_' + type
+						+ '1">[1]</a></p><div id="' + type + '1"><w:Sdt Title="Note"><p>Inside</p></w:Sdt></div>');
+					logicDocument.ClearListsCache();
+					const notes = type === "ftn" ? logicDocument.GetFootnotesList(null, null) : logicDocument.GetEndnotesList(null, null);
+					assert.strictEqual(notes.length, 1, "The pasted reference points to one " + type);
+					const [note] = notes;
+					assert.strictEqual(note.Content.length, 2);
+					assert.true(note.Content[0].IsParagraph(), "The paragraph with the note reference remains first");
+					assertBlock(assert, note.Content[1], "Note", ["Inside"]);
+					assert.strictEqual(note.Content[1].GetParent(), note);
+				}
+			} finally {
+				editor.isDocumentEditor = isDocumentEditor;
+			}
+		});
+
+		QUnit.test("places a Word inline equation and its following text after a block content control", async function (assert) {
+			const addons = Asc.Addons;
+			const clipboard = AscCommon.g_clipboardBase;
+			const pastedFrom = clipboard.pastedFrom;
+			const element = document.createElement("div");
+			document.body.appendChild(element);
+			Asc.Addons = {...addons, ooxml: true};
+			clipboard.pastedFrom = AscCommon.c_oClipboardPastedFrom.Word;
+			try {
+				const block = "<w:Sdt><p>Inside</p></w:Sdt>";
+				const equation = "<!--[if gte msEquation 12]><m:oMath><m:r>x</m:r></m:oMath><![endif]-->";
+				function assertEquationAndText(paragraph) {
+					assert.ok(paragraph.Content.some(element => element.Get_Type() === para_Math), "The equation follows the control");
+					assert.ok(paragraphText(paragraph).endsWith("After"), "Following text stays with the inline equation");
+				}
+				for (const textBefore of ["", "Before"]) {
+					initDocument();
+					element.innerHTML = "<div>" + textBefore + block + equation + "After</div>";
+					const processor = new AscCommon.PasteProcessor(AscTest.Editor, false, false, false);
+					processor._Execute(element, {}, true, true, false);
+					// When the OOXML reader is absent, insertion into the document removes empty math objects.
+					const content = processor.aContent;
+					const index = textBefore ? 1 : 0;
+					assert.strictEqual(content.length, index + 2);
+					if (textBefore)
+						assert.strictEqual(paragraphText(content[0]), textBefore);
+					assertBlock(assert, content[index], undefined, ["Inside"]);
+					assertEquationAndText(content[index + 1]);
+				}
+
+				const displayEquation = "<!--[if gte msEquation 12]><m:oMathPara><m:oMath><m:r>x</m:r></m:oMath></m:oMathPara><![endif]-->";
+				for (const [breaks, expectedText] of [["<br>", "Before\n"], ["<br><br>", "Before\n\n"]]) {
+					initDocument();
+					element.innerHTML = "<div>Before" + breaks + equation + block + "</div>";
+					const processor = new AscCommon.PasteProcessor(AscTest.Editor, false, false, false);
+					processor._Execute(element, {}, true, true, false);
+					const content = processor.aContent;
+					assert.strictEqual(content.length, 2, breaks + " before inline equation");
+					assert.strictEqual(paragraphText(content[0]), expectedText, breaks + " stays before inline equation");
+					assert.ok(content[0].Content.findIndex(item => item.Get_Type() === para_Math) > 0, "The inline equation follows the break");
+					assertBlock(assert, content[1], undefined, ["Inside"]);
+				}
+
+				initDocument();
+				element.innerHTML = "<div>Before<br>" + displayEquation + block + "</div>";
+				const displayProcessor = new AscCommon.PasteProcessor(AscTest.Editor, false, false, false);
+				displayProcessor._Execute(element, {}, true, true, false);
+				assert.strictEqual(displayProcessor.aContent.length, 3);
+				assert.strictEqual(paragraphText(displayProcessor.aContent[0]), "Before");
+				assertBlock(assert, displayProcessor.aContent[2], undefined, ["Inside"]);
+
+				initDocument();
+				const table = AscTest.CreateTable(2, 1);
+				logicDocument.AddToContent(0, table);
+				AscTest.SelectTableCells(table, 0, 0, 0, 1);
+				assert.true(logicDocument.IsTableCellSelection());
+				assert.deepEqual(await pasteHtml(block + equation + "After"), {ok: true, calls: 1});
+				const firstCell = table.Content[0].Content[0].GetContent();
+				const secondCell = table.Content[1].Content[0].GetContent();
+				assert.strictEqual(firstCell.Content.length, 2);
+				assertBlock(assert, firstCell.Content[0], undefined, ["Inside"]);
+				assert.true(firstCell.Content[1].IsEmpty());
+				assert.strictEqual(secondCell.Content.length, 1);
+				assertEquationAndText(secondCell.Content[0]);
+			} finally {
+				element.remove();
+				clipboard.pastedFrom = pastedFrom;
+				Asc.Addons = addons;
+			}
+		});
+
+		const textFormMarkup = '<w:TextForm MaxCharacters="2" MultiLine="t"></w:TextForm>';
+
+		QUnit.test("applies explicit text form properties only when Form=t", async function (assert) {
+			if (!AscCommon.IsSupportOFormFeature()) {
+				assert.ok(true, "Forms addon is not loaded");
+				return;
+			}
+
+			for (const attribute of [' Form="t"', "", ' Form="f"']) {
+				const [control] = await pasteIntoEmptyDocument(assert, "<p><w:Sdt" + attribute + ">" + textFormMarkup + "ab</w:Sdt></p>");
+				const isForm = attribute === ' Form="t"';
+				assert.strictEqual(control.IsForm(), isForm);
+				assert.strictEqual(control.IsTextForm(), isForm);
+				if (isForm) {
+					const properties = control.GetTextFormPr();
+					assert.strictEqual(properties.GetMaxCharacters(), 2);
+					assert.true(properties.GetMultiLine());
+				}
+
+				control.SetThisElementCurrent();
+				control.MoveCursorToEndPos();
+				control.Add(new AscWord.CRunText(99));
+				assert.strictEqual(control.GetInnerText(), isForm ? "ab" : "abc");
+			}
+		});
+
+		QUnit.test("preserves default, fixed and paragraph-wrapped text forms", async function (assert) {
+			if (!AscCommon.IsSupportOFormFeature()) {
+				assert.ok(true, "Forms addon is not loaded");
+				return;
+			}
+
+			for (const [markup, text, fixed] of [
+				['<p><w:Sdt Form="t">ab</w:Sdt> tail</p>', "ab", false],
+				['<p><w:Sdt Form="t" Fixed="t" FixedWidth="53" FixedHeight="11">ab</w:Sdt></p>', "ab", true],
+				['<w:Sdt Form="t"><p>Text</p></w:Sdt>', "Text", false]
+			]) {
+				const [control] = await pasteIntoEmptyDocument(assert, markup);
+				assert.ok(control instanceof CInlineLevelSdt);
+				assert.true(control.IsForm());
+				assert.true(control.IsTextForm());
+				assert.strictEqual(control.IsFixedForm(), fixed);
+				assert.strictEqual(control.GetTextFormPr().GetMaxCharacters(), -1);
+				assert.strictEqual(control.GetInnerText(), text);
+				if (markup.includes("tail"))
+					assert.strictEqual(paragraphText(logicDocument.Content[0]), "ab tail");
+			}
+		});
+
+		QUnit.test("keeps nested form properties when importing complex content controls", async function (assert) {
+			if (!AscCommon.IsSupportOFormFeature()) {
+				assert.ok(true, "Forms addon is not loaded");
+				return;
+			}
+
+			for (const attribute of [' Form="t"', "", ' Form="f"']) {
+				const markup = '<p><w:Sdt Key="ParentKey" ComplexForm="t" ComplexFormType="0"' + attribute
+					+ '>before <w:Sdt Key="ChildKey" Form="t">' + textFormMarkup + "ab</w:Sdt> after</w:Sdt></p>";
+				const [parent, child] = await pasteIntoEmptyDocument(assert, markup);
+				const isForm = attribute === ' Form="t"';
+				assert.strictEqual(parent.IsComplexForm(), isForm);
+				assert.strictEqual(parent.IsForm(), isForm);
+				assert.strictEqual(child.GetParent(), parent);
+				assert.strictEqual(child.GetTextFormPr().GetMaxCharacters(), 2);
+				assert.strictEqual(child.GetContentControlPr().FormPr.GetKey(), isForm ? "ParentKey" : "ChildKey");
+				assert.strictEqual(paragraphText(logicDocument.Content[0]), "before ab after");
+			}
+		});
+
+		QUnit.test("pastes an ordinary block without form support", async function (assert) {
+			await withFormsDisabled(async function () {
+				assert.false(AscCommon.IsSupportOFormFeature());
+				const controls = await pasteIntoEmptyDocument(assert, '<w:Sdt Title="Block"><p>Text</p></w:Sdt>');
+				assert.strictEqual(controls.length, 1);
+				assertBlock(assert, controls[0], "Block", ["Text"]);
+				assert.strictEqual(logicDocument.Content[0], controls[0]);
+				assert.strictEqual(logicDocument.Content.length, 2);
+				assert.true(logicDocument.Content[1].IsEmpty());
+			});
+		});
+
+		QUnit.test("retains the HTML paste behavior of date, checkbox and list controls", async function (assert) {
+			const checkControls = async function () {
+				const [checkbox] = await pasteIntoEmptyDocument(assert,
+					'<p><w:Sdt CheckBox="t" CheckBoxIsChecked="t">☑</w:Sdt></p>');
+				assert.true(checkbox.IsCheckBoxChecked());
+
+				for (const type of ["DropDown", "ComboBox"]) {
+					const [list] = await pasteIntoEmptyDocument(assert, '<p><w:Sdt ' + type
+						+ '="t"><w:ListItem ListValue="item-key" DataValue="Item caption"></w:ListItem>Item caption</w:Sdt></p>');
+					assert.true(list.IsComboBox());
+					assert.strictEqual(list.GetComboBoxPr().GetItemDisplayText(0), "Item caption");
+					assert.strictEqual(list.GetComboBoxPr().GetItemValue(0), "item-key");
+				}
+			};
+			await checkControls();
+			if (AscCommon.IsSupportOFormFeature()) {
+				const [date] = await pasteIntoEmptyDocument(assert,
+					'<p><w:Sdt MapToDateTime="t" Date="2026-01-02T00:00:00Z">02.01.2026</w:Sdt></p>');
+				assert.strictEqual(date.GetDatePickerPr().GetFullDate(), "2026-01-02T00:00:00Z");
+				await withFormsDisabled(checkControls);
+			}
+		});
+
+		QUnit.test("skips word sdt branch when pasting html in presentation mode", function (assert) {
+			const ids = AscCommon.PasteElementsId;
+			const isDocument = ids.g_bIsDocumentCopyPaste;
+			const isPdf = ids.g_bIsPDFCopyPaste;
+			ids.g_bIsDocumentCopyPaste = false;
+			const element = document.createElement("div");
+			document.body.appendChild(element);
+			try {
+				for (const pdf of [false, true]) {
+					ids.g_bIsPDFCopyPaste = pdf;
+					for (const [markup, text] of [
+						['<w:Sdt Title="Block"><p>Slide text</p></w:Sdt>', "Slide text"],
+						["<p><w:Sdt>Inline</w:Sdt></p>", "Inline"]
+					]) {
+						element.innerHTML = markup;
+						const processor = new AscCommon.PasteProcessor(AscTest.Editor, false, false, false);
+						const shape = pdf ? new AscPDF.CPdfShape() : new AscFormat.CShape();
+						shape.setTxBody(AscFormat.CreateTextBodyFromString("", AscTest.DrawingDocument, shape));
+						processor._Execute(element, {}, true, true, false, [shape], [], []);
+						assert.strictEqual(shape.getDocContent().GetText({ParaSeparator: ""}), text, pdf ? "PDF" : "Slide");
+					}
+				}
+			} finally {
+				element.remove();
+				ids.g_bIsDocumentCopyPaste = isDocument;
+				ids.g_bIsPDFCopyPaste = isPdf;
+			}
+		});
+
+		QUnit.test("pastes block content controls into presentation drawing content as paragraphs", async function (assert) {
+			initDocument();
+			assert.true(AscCommon.PasteElementsId.g_bIsDocumentCopyPaste, "Word paste mode is active");
+			const drawingObjects = logicDocument.DrawingObjects;
+			const previousTextSelection = drawingObjects.selection.textSelection;
+			const previousDocPosType = logicDocument.GetDocPosType();
+			try {
+				for (const [initialText, moveToEnd, markup, expected] of [
+					["", false, '<w:Sdt Title="Block"><p>Text</p><p>Second</p></w:Sdt>', ["Text", "Second", ""]],
+					["Title", true, '<w:Sdt Title="Block"><p>Text</p></w:Sdt>', ["TitleText", ""]],
+					["", false, '<p>First</p><w:Sdt Title="Block"><p>Second</p></w:Sdt>', ["First", "Second", ""]],
+					["Title", true, '<w:Sdt Form="t">Inline</w:Sdt>', ["TitleInline"]],
+					["", false, '<p><w:Sdt Form="t">Inline</w:Sdt></p>', ["Inline", ""]]
+				]) {
+					const shape = new AscFormat.CShape();
+					shape.setTxBody(AscFormat.CreateTextBodyFromString(initialText, AscTest.DrawingDocument, shape));
+					const content = shape.getDocContent();
+					assert.true(content.bPresentation, "Target drawing content is in presentation mode");
+					if (moveToEnd)
+						content.Content[0].MoveCursorToEndPos();
+					else
+						content.Content[0].MoveCursorToStartPos();
+
+					drawingObjects.selection.textSelection = shape;
+					logicDocument.SetDocPosType(docpostype_DrawingObjects);
+
+					assert.deepEqual(await pasteHtml(markup), {ok: true, calls: 1}, markup);
+					assert.strictEqual(content.Content.length, expected.length, markup);
+					assert.deepEqual(content.Content.map(paragraphText), expected, markup);
+					assert.true(content.Content.every(element => element instanceof AscWord.Paragraph), markup);
+					assert.strictEqual(content.GetAllContentControls().length, 0, markup);
+					assert.strictEqual(logicDocument.GetAllContentControls().length, 0, markup);
+				}
+			} finally {
+				drawingObjects.selection.textSelection = previousTextSelection;
+				logicDocument.SetDocPosType(previousDocPosType);
+			}
+		});
+
+		QUnit.test("pastes block content controls into presentation drawings inside headers and notes", async function (assert) {
+			const editor = AscTest.Editor;
+			const isDocumentEditor = editor.isDocumentEditor;
+			editor.isDocumentEditor = true;
+			const drawingObjects = logicDocument.DrawingObjects;
+			const previousTextSelection = drawingObjects.selection.textSelection;
+			const previousDocPosType = logicDocument.GetDocPosType();
+			const previousCurHdrFtr = logicDocument.HdrFtr.CurHdrFtr;
+			const previousCurFootnote = logicDocument.Footnotes.CurFootnote;
+			const previousCurEndnote = logicDocument.Endnotes.CurEndnote;
+			try {
+				const targets = [
+					["header", () => {
+						const header = new CHeaderFooter(logicDocument.HdrFtr, logicDocument, logicDocument.DrawingDocument, hdrftr_Header);
+						AscTest.GetFinalSection().Set_Header_Default(header);
+						logicDocument.SetDocPosType(docpostype_HdrFtr);
+						logicDocument.HdrFtr.CurHdrFtr = header;
+						assert.strictEqual(logicDocument.GetDocPosType(), docpostype_HdrFtr);
+						return header.Content;
+					}],
+					["footnote", () => {
+						logicDocument.AddFootnote();
+						assert.strictEqual(logicDocument.GetDocPosType(), docpostype_Footnotes);
+						return logicDocument.Footnotes.CurFootnote;
+					}],
+					["endnote", () => {
+						logicDocument.AddEndnote();
+						assert.strictEqual(logicDocument.GetDocPosType(), docpostype_Endnotes);
+						return logicDocument.Endnotes.CurEndnote;
+					}]
+				];
+
+				for (const [label, enterContainer] of targets) {
+					for (const [markup, expected] of [
+						['<w:Sdt Title="Block"><p>Text</p><p>Second</p></w:Sdt>', ["Text", "Second", ""]],
+						['<p>First</p><w:Sdt Title="Block"><p>Second</p></w:Sdt>', ["First", "Second", ""]]
+					]) {
+						logicDocument.SetDocPosType(docpostype_Content);
+						initDocument();
+						const container = enterContainer();
+						const shape = new AscFormat.CShape();
+						shape.setTxBody(AscFormat.CreateTextBodyFromString("", AscTest.DrawingDocument, shape));
+						const content = shape.getDocContent();
+						assert.true(content.bPresentation, label + " drawing content is in presentation mode");
+						content.Content[0].MoveCursorToStartPos();
+
+						drawingObjects.selection.textSelection = shape;
+						container.SetDocPosType(docpostype_DrawingObjects);
+
+						assert.deepEqual(await pasteHtml(markup), {ok: true, calls: 1}, label + ": " + markup);
+						assert.deepEqual(content.Content.map(paragraphText), expected, label + ": " + markup);
+						assert.true(content.Content.every(element => element instanceof AscWord.Paragraph), label + ": " + markup);
+						assert.strictEqual(content.GetAllContentControls().length, 0, label + ": " + markup);
+					}
+
+					logicDocument.SetDocPosType(docpostype_Content);
+					initDocument();
+					const container = enterContainer();
+					assert.strictEqual(container.GetDocPosType(), docpostype_Content, label + " text mode");
+					assert.deepEqual(await pasteHtml('<w:Sdt Title="Block"><p>Text</p></w:Sdt>'), {ok: true, calls: 1}, label + " text");
+					const controls = container.GetAllContentControls();
+					assert.strictEqual(controls.length, 1, label + " preserves block SDT outside presentation drawings");
+					assertBlock(assert, controls[0], "Block", ["Text"]);
+				}
+			} finally {
+				logicDocument.SetDocPosType(docpostype_Content);
+				initDocument();
+				logicDocument.ClearListsCache();
+				logicDocument.HdrFtr.CurHdrFtr = previousCurHdrFtr;
+				logicDocument.Footnotes.CurFootnote = previousCurFootnote;
+				logicDocument.Endnotes.CurEndnote = previousCurEndnote;
+				drawingObjects.selection.textSelection = previousTextSelection;
+				logicDocument.SetDocPosType(previousDocPosType);
+				editor.isDocumentEditor = isDocumentEditor;
+			}
+		});
+
+		QUnit.test("preserves pasted text from links and content controls in a header chart title", async function (assert) {
+			const editor = AscTest.Editor;
+			const drawingObjects = logicDocument.DrawingObjects;
+			const previousChartSelection = drawingObjects.selection.chartSelection;
+			const previousDocPosType = logicDocument.GetDocPosType();
+			const previousHeader = logicDocument.HdrFtr.CurHdrFtr;
+			const isDocumentEditor = editor.isDocumentEditor;
+			try {
+				editor.isDocumentEditor = true;
+				AscFormat.CHART_STYLE_MANAGER.init();
+				const radioButton = '<w:Sdt CheckBox="t" CheckBoxIsChecked="f" CheckBoxValueUnchecked="○" '
+					+ 'CheckBoxFontUnchecked="Segoe UI Symbol" GroupKey="Group 1" Form="t" Text="Choice 1"></w:Sdt>';
+				for (const [markup, expected] of [
+					['<p>Before <a href="https://example.com">caption</a> after</p>', ["Before caption after", ""]],
+					['<w:Sdt Title="Block"><p>First</p><p>Second</p></w:Sdt>', ["First", "Second", ""]],
+					["<p>Before " + radioButton + " after</p>", ["Before ○Choice 1 after", ""]]
+				]) {
+					logicDocument.SetDocPosType(docpostype_Content);
+					initDocument();
+					const header = new CHeaderFooter(logicDocument.HdrFtr, logicDocument, logicDocument.DrawingDocument, hdrftr_Header);
+					AscTest.GetFinalSection().Set_Header_Default(header);
+					logicDocument.HdrFtr.CurHdrFtr = header;
+					logicDocument.SetDocPosType(docpostype_HdrFtr);
+					header.Content.SetDocPosType(docpostype_DrawingObjects);
+
+					const chartSpace = new AscFormat.CChartSpace();
+					chartSpace.setChart(new AscFormat.CChart());
+					const title = new AscFormat.CTitle();
+					chartSpace.chart.setTitle(title);
+					title.setTx(new AscFormat.CChartText());
+					title.tx.setRich(AscFormat.CreateTextBodyFromString("", AscTest.DrawingDocument, title));
+					chartSpace.selection.textSelection = title;
+					drawingObjects.selection.chartSelection = chartSpace;
+					const content = title.getDocContent();
+					content.Content[0].MoveCursorToStartPos();
+
+					assert.deepEqual(await pasteHtml(markup), {ok: true, calls: 1}, markup);
+					assert.deepEqual(content.Content.map(paragraphText), expected, markup);
+					assert.strictEqual(content.GetAllContentControls().length, 0, markup);
+				}
+			} finally {
+				logicDocument.SetDocPosType(docpostype_Content);
+				initDocument();
+				logicDocument.HdrFtr.CurHdrFtr = previousHeader;
+				drawingObjects.selection.chartSelection = previousChartSelection;
+				logicDocument.SetDocPosType(previousDocPosType);
+				editor.isDocumentEditor = isDocumentEditor;
+			}
+		});
+
+		QUnit.test("pastes block content controls into selected table cells", async function (assert) {
+			function selectTable(rows) {
+				initDocument();
+				const table = AscTest.CreateTable(rows, 2);
+				logicDocument.AddToContent(0, table);
+				const cells = table.Content.map(row => row.Content.map(cell => cell.GetContent()));
+				cells[0].forEach((content, index) => {
+					const run = AscTest.CreateRun();
+					run.AddText("old" + index);
+					content.Content[0].AddToContent(0, run);
+				});
+				AscTest.SelectTableCells(table, 0, 0, 1, rows - 1);
+				assert.true(logicDocument.IsTableCellSelection());
+				return cells;
+			}
+
+			const block = '<w:Sdt Title="Block"><p>Text</p><p>Second paragraph</p></w:Sdt>';
+			async function pasteUndoRedo() {
+				const [row] = selectTable(1);
+				assert.deepEqual(await pasteHtml(block), {ok: true, calls: 1});
+				function assertPasted() {
+					for (const cell of row) {
+						assert.strictEqual(cell.Content.length, 2);
+						assertBlock(assert, cell.Content[0], "Block", ["Text", "Second paragraph"]);
+						assert.true(cell.Content[1].IsEmpty());
+					}
+				}
+				assertPasted();
+				logicDocument.Document_Undo();
+				assert.deepEqual(row.map(cell => cell.Content.length), [1, 1]);
+				assert.deepEqual(row.map(cell => paragraphText(cell.GetAllParagraphs()[0])), ["old0", "old1"]);
+				logicDocument.Document_Redo();
+				assertPasted();
+			}
+
+			await pasteUndoRedo();
+			if (AscCommon.IsSupportOFormFeature())
+				await withFormsDisabled(pasteUndoRedo);
+
+			for (const [markup, first, second] of [
+				["<p>First</p>" + block, "First", ["Text", "Second paragraph"]],
+				["<p><br></p>" + block, "", ["Text", "Second paragraph"]],
+				["<p>&nbsp;</p>" + block, "\u00a0", ["Text", "Second paragraph"]],
+				["<w:Sdt><p>One</p></w:Sdt> <w:Sdt><p>Two</p></w:Sdt>", ["One"], ["Two"]],
+				["<w:Sdt><p>One</p></w:Sdt>\n  <w:Sdt><p>Two</p></w:Sdt>", ["One"], ["Two"]]
+			]) {
+				const cells = selectTable(2);
+				assert.deepEqual(await pasteHtml(markup), {ok: true, calls: 1});
+				for (let row = 0; row < cells.length; row++) {
+					const expected = row === 0 ? first : second;
+					for (const cell of cells[row]) {
+						const element = cell.Content[0];
+						if (Array.isArray(expected)) {
+							assert.strictEqual(cell.Content.length, 2);
+							assertBlock(assert, element, undefined, expected);
+							assert.true(cell.Content[1].IsEmpty());
+						} else {
+							assert.strictEqual(cell.Content.length, expected === "" ? 2 : 1, markup);
+							assert.ok(element instanceof AscWord.Paragraph);
+							assert.strictEqual(paragraphText(element), expected);
+							if (expected === "")
+								assert.true(cell.Content[1].IsEmpty());
+						}
+					}
+				}
+			}
+		});
+	});
+
+	for (const isEndnote of [false, true]) {
+		QUnit.test((isEndnote ? 'endnote' : 'footnote') + ' internal number keeps its copy value', function (assert) {
+			const done = assert.async();
+			AscTest.ClearDocument();
+			logicDocument.AddToContent(0, AscTest.CreateParagraph());
+			logicDocument.SetDocPosType(docpostype_Content);
+			logicDocument.Content[0].MoveCursorToEndPos();
+			const controller = isEndnote ? logicDocument.Endnotes : logicDocument.Footnotes;
+			const method = isEndnote ? 'CreateEndnote' : 'CreateFootnote';
+			const original = controller[method];
+			controller[method] = function () {
+				const note = original.call(this);
+				note.LogicDocument = logicDocument;
+				return note;
+			};
+			let note;
+			try {
+				note = isEndnote ? logicDocument.AddEndnote() : logicDocument.AddFootnote();
+			} finally {
+				controller[method] = original;
+			}
+			const paragraph = note.Content[0];
+			const marker = paragraph.Content[0].Content[0];
+			const originalReference = note.Ref;
+			AscTest.SelectParagraphRange(paragraph, 0, 1);
+			const binary = new AscCommon.CopyProcessor(AscTest.Editor).Start();
+			const processor = new AscCommon.PasteProcessor(AscTest.Editor, false, false, false, false);
+			const result = processor.ReadFromBinary(binary.slice('docData;'.length));
+			const readMarker = result.content[0].Content.flatMap(run => run.Content || [])
+				.find(item => item.Type === marker.Type);
+			assert.ok(readMarker, 'the native copy contains the internal marker');
+			assert.strictEqual(readMarker.ClipboardText, marker.private_GetString());
+			assert.strictEqual(note.Ref, originalReference, 'copy keeps the external reference');
+			logicDocument.SetDocPosType(docpostype_Content);
+			logicDocument.Content[0].MoveCursorToEndPos();
+			AscTest.Editor.asc_PasteData(AscCommon.c_oAscClipboardDataFormat.Internal, binary,
+				undefined, undefined, undefined, function () {
+					const items = logicDocument.Content[0].Content.flatMap(run => run.Content || []);
+					assert.notOk(items.some(item => item.Type === marker.Type), 'the body has no internal marker');
+					assert.ok(logicDocument.GetText().includes(marker.private_GetString()),
+						'the body contains the copied number');
+					assert.strictEqual(note.Ref, originalReference, 'paste keeps the external reference');
+					const history = AscCommon.History;
+					const point = history.Points[history.Index];
+					history.CollaborativeEditing.Refresh_DCChanges();
+					let readItems = 0;
+					for (const entry of point.Items) {
+						if (!entry.Data.Items || !entry.Binary)
+							continue;
+						const stream = new AscCommon.FT_Stream2(history.BinaryWriter.data,
+							history.BinaryWriter.GetCurPosition());
+						stream.Seek2(entry.Binary.Pos);
+						stream.GetString2();
+						stream.GetLong();
+						const change = new entry.Data.constructor(entry.Class);
+						change.ReadFromBinary(stream);
+						readItems++;
+					}
+					assert.ok(readItems > 0, 'history changes can be decoded after refresh');
+					const pastedText = logicDocument.Content[0].GetText();
+					logicDocument.Document_Undo();
+					assert.notStrictEqual(logicDocument.Content[0].GetText(), pastedText);
+					logicDocument.Document_Redo();
+					assert.strictEqual(logicDocument.Content[0].GetText(), pastedText);
+					assert.strictEqual(note.Ref, originalReference);
+					logicDocument.SetDocPosType(docpostype_Content);
+					AscTest.ClearDocument();
+					done();
+				});
+		});
+	}
+	QUnit.test('copied note markers keep their captured value when copied again', function (assert) {
+		for (const Marker of [AscWord.CRunFootnoteRef, AscWord.CRunEndnoteRef]) {
+			const marker = new Marker(null);
+			marker.ClipboardText = 'iii';
+			assert.strictEqual(marker.Copy().ClipboardText, 'iii');
+			assert.strictEqual(marker.Copy().Copy().ClipboardText, 'iii');
+		}
+	});
+	QUnit.test('text-only extraction keeps a captured note number between adjacent text', function (assert) {
+		AscTest.ClearDocument();
+		const paragraph = AscTest.CreateParagraph();
+		logicDocument.AddToContent(0, paragraph);
+		const run = AscTest.AddTextToParagraph(paragraph, 'ab');
+		const marker = new AscWord.CRunEndnoteRef(null);
+		marker.ClipboardText = 'iii';
+		run.AddToContent(1, marker);
+		const processor = new AscCommon.PasteProcessor(AscTest.Editor, false, false, false, false);
+		assert.ok(processor._getTextFromContent([paragraph], {Numbering: false}).includes('aiiib'));
+		AscTest.ClearDocument();
+	});
+	for (const isEndnote of [false, true]) {
+		QUnit.test((isEndnote ? 'endnote' : 'footnote')
+			+ ' pasted number and next edit apply to another document run', function (assert) {
+			const done = assert.async();
+			AscTest.ClearDocument();
+			logicDocument.AddToContent(0, AscTest.CreateParagraph());
+			logicDocument.SetDocPosType(docpostype_Content);
+			logicDocument.Content[0].MoveCursorToEndPos();
+			const controller = isEndnote ? logicDocument.Endnotes : logicDocument.Footnotes;
+			const method = isEndnote ? 'CreateEndnote' : 'CreateFootnote';
+			const create = controller[method];
+			controller[method] = function () {
+				const note = create.call(this);
+				note.LogicDocument = logicDocument;
+				return note;
+			};
+			const note = isEndnote ? logicDocument.AddEndnote() : logicDocument.AddFootnote();
+			controller[method] = create;
+			const originalReference = note.Ref;
+			AscTest.SelectParagraphRange(note.Content[0], 0, 1);
+			const binary = new AscCommon.CopyProcessor(AscTest.Editor).Start();
+			logicDocument.SetDocPosType(docpostype_Content);
+			logicDocument.Content[0].MoveCursorToEndPos();
+			AscTest.Editor.asc_PasteData(AscCommon.c_oAscClipboardDataFormat.Internal, binary,
+				undefined, undefined, undefined, function () {
+					const history = AscCommon.History;
+					const firstPoint = history.Points[history.Index];
+					const sender = logicDocument.Content[0].Content.find(run => run.Content
+						&& run.Content.some(item => item.Type === para_Text));
+					let recipient;
+					try {
+						recipient = AscFormat.ExecuteNoHistory(function () {
+							const document = new AscWord.CDocument(AscTest.DrawingDocument, true);
+							document.Api = AscTest.Editor;
+							const run = AscTest.CreateRun();
+							document.Content[0].AddToContent(0, run);
+							return run;
+						}, null, []);
+					} finally {
+						AscCommon.History.Set_LogicDocument(logicDocument);
+						AscCommon.CollaborativeEditing.SetLogicDocument(logicDocument);
+						AscTest.DrawingDocument.m_oLogicDocument = logicDocument;
+						AscTest.Editor.WordControl.m_oLogicDocument = logicDocument;
+						AscTest.Editor.WordControl.m_oDrawingDocument.m_oLogicDocument = logicDocument;
+					}
+					assert.strictEqual(history.Document, logicDocument);
+					assert.strictEqual(AscCommon.CollaborativeEditing.GetLogicDocument(), logicDocument);
+					const senderId = sender.Get_Id();
+					const mappedSender = AscCommon.g_oTableId.map[senderId];
+					function applyPoint(point) {
+						const entries = point.Items.filter(entry => entry.Class === sender && entry.Data.Items);
+						AscCommon.g_oTableId.map[senderId] = recipient;
+						try {
+							for (const entry of entries) {
+								const remote = new AscCommon.CCollaborativeChanges();
+								assert.ok(remote.Set_FromUndoRedo(entry.Class, entry.Data, entry.Binary));
+								assert.ok(remote.Apply_Data(), 'change applies to the matched recipient run');
+							}
+						} finally {
+							AscCommon.g_oTableId.map[senderId] = mappedSender;
+						}
+						return entries.length;
+					}
+					history.CollaborativeEditing.Refresh_DCChanges();
+					assert.ok(applyPoint(firstPoint) > 0);
+					assert.strictEqual(recipient.GetText(), sender.GetText());
+					assert.notOk(recipient.Content.some(item => item.Type === (isEndnote
+						? para_EndnoteRef : para_FootnoteRef)));
+					logicDocument.StartAction(AscDFH.historydescription_Document_PasteHotKey);
+					sender.AddText('X');
+					logicDocument.FinalizeAction();
+					const nextPoint = history.Points[history.Index];
+					history.CollaborativeEditing.Refresh_DCChanges();
+					assert.ok(applyPoint(nextPoint) > 0);
+					assert.strictEqual(recipient.GetText(), sender.GetText());
+					assert.ok(recipient.Paragraph.GetText().includes('1X'));
+					assert.strictEqual(note.Ref, originalReference);
+					logicDocument.SetDocPosType(docpostype_Content);
+					AscTest.ClearDocument();
+					done();
+				});
+		});
+	}
+	QUnit.test('copied footnote number keeps neighboring text in order', function (assert) {
+		const done = assert.async();
+		AscTest.ClearDocument();
+		logicDocument.AddToContent(0, AscTest.CreateParagraph());
+		logicDocument.SetDocPosType(docpostype_Content);
+		logicDocument.Content[0].MoveCursorToEndPos();
+		const controller = logicDocument.Footnotes;
+		const create = controller.CreateFootnote;
+		controller.CreateFootnote = function () {
+			const note = create.call(this);
+			note.LogicDocument = logicDocument;
+			return note;
+		};
+		const note = logicDocument.AddFootnote();
+		controller.CreateFootnote = create;
+		const originalReference = note.Ref;
+		AscTest.AddTextToParagraph(note.Content[0], ' ab');
+		AscTest.SelectParagraphRange(note.Content[0], 0, 5);
+		const binary = new AscCommon.CopyProcessor(AscTest.Editor).Start();
+		logicDocument.SetDocPosType(docpostype_Content);
+		logicDocument.Content[0].MoveCursorToEndPos();
+		const count = Object.keys(controller.Footnote).length;
+		AscTest.Editor.asc_PasteData(AscCommon.c_oAscClipboardDataFormat.Internal, binary,
+			undefined, undefined, undefined, function () {
+				const body = logicDocument.Content[0];
+				assert.ok(body.GetText().includes('1  ab'));
+				assert.notOk(body.Content.flatMap(run => run.Content || [])
+					.some(item => item.Type === para_FootnoteRef));
+				assert.strictEqual(Object.keys(controller.Footnote).length, count);
+				assert.strictEqual(note.Ref, originalReference);
+				logicDocument.SetDocPosType(docpostype_Content);
+				AscTest.ClearDocument();
+				done();
+			});
+	});
+	QUnit.test('copied Roman endnote number stays text after source renumbering', function (assert) {
+		const done = assert.async();
+		AscTest.ClearDocument();
+		logicDocument.AddToContent(0, AscTest.CreateParagraph());
+		logicDocument.SetDocPosType(docpostype_Content);
+		logicDocument.Content[0].MoveCursorToEndPos();
+		const controller = logicDocument.Endnotes;
+		const create = controller.CreateEndnote;
+		controller.CreateEndnote = function () {
+			const note = create.call(this);
+			note.LogicDocument = logicDocument;
+			return note;
+		};
+		const note = logicDocument.AddEndnote();
+		controller.CreateEndnote = create;
+		const marker = note.Content[0].Content[0].Content[0];
+		const section = AscTest.GetFinalSection();
+		note.SetNumber(3, section, false);
+		marker.UpdateNumber(note);
+		marker.NumFormat = Asc.c_oAscNumberingFormat.LowerRoman;
+		AscTest.SelectParagraphRange(note.Content[0], 0, 1);
+		const binary = new AscCommon.CopyProcessor(AscTest.Editor).Start();
+		note.SetNumber(4, section, false);
+		marker.UpdateNumber(note);
+		marker.NumFormat = Asc.c_oAscNumberingFormat.LowerRoman;
+		assert.strictEqual(marker.private_GetString(), 'iv');
+		logicDocument.SetDocPosType(docpostype_Content);
+		logicDocument.Content[0].MoveCursorToEndPos();
+		const before = Object.keys(controller.Endnote).length;
+		AscTest.Editor.asc_PasteData(AscCommon.c_oAscClipboardDataFormat.Internal, binary,
+			undefined, undefined, undefined, function () {
+				assert.ok(logicDocument.Content[0].GetText().includes('iii'));
+				logicDocument.Recalculate();
+				assert.ok(logicDocument.Content[0].GetText().includes('iii'));
+				assert.strictEqual(Object.keys(controller.Endnote).length, before);
+				assert.notOk(logicDocument.Content[0].Content.flatMap(run => run.Content || [])
+					.some(item => item.Type === marker.Type));
+				logicDocument.SetDocPosType(docpostype_Content);
+				AscTest.ClearDocument();
+				done();
+			});
+	});
+	QUnit.test('a textual custom footnote mark is copied once with adjacent text', function (assert) {
+		const done = assert.async();
+		AscTest.ClearDocument();
+		logicDocument.AddToContent(0, AscTest.CreateParagraph());
+		logicDocument.SetDocPosType(docpostype_Content);
+		logicDocument.Content[0].MoveCursorToEndPos();
+		const controller = logicDocument.Footnotes;
+		const create = controller.CreateFootnote;
+		controller.CreateFootnote = function () {
+			const note = create.call(this);
+			note.LogicDocument = logicDocument;
+			return note;
+		};
+		const note = logicDocument.AddFootnote('*');
+		controller.CreateFootnote = create;
+		const noteCount = Object.keys(controller.Footnote).length;
+		AscTest.AddTextToParagraph(note.Content[0], 'x');
+		AscTest.SelectParagraphRange(note.Content[0], 0, 4);
+		const binary = new AscCommon.CopyProcessor(AscTest.Editor).Start();
+		const target = AscTest.CreateParagraph();
+		logicDocument.AddToContent(1, target);
+		logicDocument.SetDocPosType(docpostype_Content);
+		logicDocument.RemoveSelection();
+		target.Document_SetThisElementCurrent();
+		target.MoveCursorToEndPos();
+		AscTest.Editor.asc_PasteData(AscCommon.c_oAscClipboardDataFormat.Internal, binary,
+			undefined, undefined, undefined, function () {
+				assert.strictEqual(target.GetText(), '* x\r\n');
+				assert.strictEqual(Object.keys(controller.Footnote).length, noteCount);
+				logicDocument.SetDocPosType(docpostype_Content);
+				AscTest.ClearDocument();
+				done();
+			});
+	});
+	QUnit.test('drag copy keeps the source footnote reference and captured number', function (assert) {
+		AscTest.ClearDocument();
+		logicDocument.AddToContent(0, AscTest.CreateParagraph());
+		logicDocument.SetDocPosType(docpostype_Content);
+		logicDocument.Content[0].MoveCursorToEndPos();
+		const controller = logicDocument.Footnotes;
+		const create = controller.CreateFootnote;
+		controller.CreateFootnote = function () {
+			const note = create.call(this);
+			note.LogicDocument = logicDocument;
+			return note;
+		};
+		const note = logicDocument.AddFootnote();
+		controller.CreateFootnote = create;
+		const reference = note.Ref;
+		AscTest.SelectParagraphRange(note.Content[0], 0, 1);
+		logicDocument.StartAction(AscDFH.historydescription_Document_DragText);
+		const content = logicDocument.GetSelectedContent(true);
+		const copiedMarker = content.Elements[0].Element.Content.flatMap(run => run.Content || [])
+			.find(item => item.Type === para_FootnoteRef);
+		assert.ok(copiedMarker);
+		assert.strictEqual(copiedMarker.ClipboardText, '1');
+		assert.strictEqual(note.Ref, reference);
+		logicDocument.CancelAction();
+		logicDocument.FinalizeAction(false);
+		logicDocument.SetDocPosType(docpostype_Content);
+		AscTest.ClearDocument();
+	});
+	QUnit.test('drag move does not convert its note marker to copied text', function (assert) {
+		AscTest.ClearDocument();
+		logicDocument.AddToContent(0, AscTest.CreateParagraph());
+		const content = new AscCommonWord.CSelectedContent();
+		let prepared = false;
+		const stop = new Error('stop after checking preparation');
+		content.CanInsert = () => true;
+		content.private_PrepareNoteRefsForInsert = () => { prepared = true; };
+		content.PrepareObjectsForInsert = () => { throw stop; };
+		assert.throws(() => content.Insert({Paragraph: logicDocument.Content[0]}, true, false), stop);
+		assert.notOk(prepared);
+		AscTest.ClearDocument();
+	});
+	QUnit.test('old marker-only paste preserves selection and redo', function (assert) {
+		const done = assert.async();
+		AscTest.ClearDocument();
+		logicDocument.AddToContent(0, AscTest.CreateParagraph());
+		logicDocument.SetDocPosType(docpostype_Content);
+		logicDocument.Content[0].MoveCursorToEndPos();
+		const controller = logicDocument.Footnotes;
+		const create = controller.CreateFootnote;
+		controller.CreateFootnote = function () {
+			const note = create.call(this);
+			note.LogicDocument = logicDocument;
+			return note;
+		};
+		const note = logicDocument.AddFootnote();
+		controller.CreateFootnote = create;
+		const marker = note.Content[0].Content[0].Content[0];
+		const copy = marker.constructor.prototype.Copy;
+		marker.constructor.prototype.Copy = function (options) {
+			const oldCopy = copy.call(this, options);
+			delete oldCopy.ClipboardText;
+			return oldCopy;
+		};
+		AscTest.SelectParagraphRange(note.Content[0], 0, 1);
+		let oldBinary;
+		try {
+			oldBinary = new AscCommon.CopyProcessor(AscTest.Editor).Start();
+		} finally {
+			marker.constructor.prototype.Copy = copy;
+		}
+		assert.ok(AscCommonWord.IsLegacyNoteMarkerOnlyCopy(oldBinary.slice('docData;'.length)));
+		assert.notOk(AscCommonWord.IsLegacyNoteMarkerOnlyCopy('DOCY;v5;100;AA=='));
+		const originalDecode = AscCommon.Base64.decode;
+		let decodedInputLength = 0;
+		AscCommon.Base64.decode = function (input, ...args) {
+			decodedInputLength = Math.max(decodedInputLength, input.length);
+			return originalDecode.call(this, input, ...args);
+		};
+		try {
+			AscCommonWord.IsLegacyNoteMarkerOnlyCopy(oldBinary.slice('docData;'.length));
+		} finally {
+			AscCommon.Base64.decode = originalDecode;
+		}
+		assert.ok(decodedInputLength < oldBinary.length - 'docData;'.length,
+			'the probe does not decode the whole clipboard payload');
+		const target = AscTest.CreateParagraph();
+		logicDocument.AddToContent(1, target);
+		const run = AscTest.AddTextToParagraph(target, 'TARGET');
+		logicDocument.StartAction(AscDFH.historydescription_Document_PasteHotKey);
+		run.AddText('!');
+		logicDocument.FinalizeAction();
+		logicDocument.Document_Undo();
+		logicDocument.SetDocPosType(docpostype_Content);
+		AscTest.SelectParagraphRange(target, 0, 6);
+		const before = {text: target.GetText(), index: AscCommon.History.Index,
+			points: AscCommon.History.Points.length};
+		assert.ok(before.points - before.index > 1, 'redo is available before paste');
+		AscTest.Editor.asc_PasteData(AscCommon.c_oAscClipboardDataFormat.Internal, oldBinary,
+			undefined, undefined, undefined, function () {
+				assert.strictEqual(target.GetText(), before.text);
+				assert.ok(logicDocument.IsSelectionUse(), 'target selection remains');
+				assert.strictEqual(AscCommon.History.Index, before.index);
+				assert.strictEqual(AscCommon.History.Points.length, before.points);
+				logicDocument.RemoveSelection();
+				target.MoveCursorToEndPos();
+				const cursorText = target.GetText();
+				AscTest.Editor.asc_PasteData(AscCommon.c_oAscClipboardDataFormat.Internal, oldBinary,
+					undefined, undefined, undefined, function () {
+						assert.strictEqual(target.GetText(), cursorText);
+						assert.notOk(logicDocument.IsSelectionUse(), 'cursor remains without selection');
+						assert.strictEqual(AscCommon.History.Index, before.index);
+						assert.strictEqual(AscCommon.History.Points.length, before.points);
+						logicDocument.SetDocPosType(docpostype_Content);
+						AscTest.ClearDocument();
+						done();
+					});
+			});
+	});
+	QUnit.test('direct special paste of an old marker keeps selected text', function (assert) {
+		AscTest.ClearDocument();
+		logicDocument.AddToContent(0, AscTest.CreateParagraph());
+		logicDocument.SetDocPosType(docpostype_Content);
+		logicDocument.Content[0].MoveCursorToEndPos();
+		const controller = logicDocument.Footnotes;
+		const create = controller.CreateFootnote;
+		controller.CreateFootnote = function () {
+			const note = create.call(this);
+			note.LogicDocument = logicDocument;
+			return note;
+		};
+		const note = logicDocument.AddFootnote();
+		controller.CreateFootnote = create;
+		const marker = note.Content[0].Content[0].Content[0];
+		const copy = marker.constructor.prototype.Copy;
+		marker.constructor.prototype.Copy = function (options) {
+			const copied = copy.call(this, options);
+			delete copied.ClipboardText;
+			return copied;
+		};
+		AscTest.SelectParagraphRange(note.Content[0], 0, 1);
+		let oldBinary;
+		try {
+			oldBinary = new AscCommon.CopyProcessor(AscTest.Editor).Start();
+		} finally {
+			marker.constructor.prototype.Copy = copy;
+		}
+		assert.ok(AscCommonWord.IsLegacyNoteMarkerOnlyCopy(oldBinary.slice('docData;'.length)));
+		const target = AscTest.CreateParagraph();
+		logicDocument.AddToContent(1, target);
+		AscTest.AddTextToParagraph(target, 'TARGET');
+		logicDocument.SetDocPosType(docpostype_Content);
+		AscTest.SelectParagraphRange(target, 0, 6);
+		const before = target.GetText();
+		const helper = AscCommon.g_specialPasteHelper;
+		const oldData = helper.specialPasteData;
+		const clipboard = AscCommon.g_clipboardBase;
+		const oldInit = clipboard.initSpecialPasteData;
+		helper.specialPasteData = {
+			_format: AscCommon.c_oAscClipboardDataFormat.Internal,
+			data1: oldBinary,
+		};
+		clipboard.initSpecialPasteData = callback => callback();
+		try {
+			AscCommon.DocumentEditorApi.prototype.asc_SpecialPasteData.call(AscTest.Editor,
+				Asc.c_oSpecialPasteProps.destinationFormatting, true);
+			assert.strictEqual(target.GetText(), before);
+			assert.ok(logicDocument.IsSelectionUse());
+		} finally {
+			clipboard.initSpecialPasteData = oldInit;
+			helper.specialPasteData = oldData;
+			AscTest.ClearDocument();
+		}
+	});
+	QUnit.test('old marker-only HTML paste keeps the selection', function (assert) {
+		const done = assert.async();
+		AscTest.ClearDocument();
+		logicDocument.AddToContent(0, AscTest.CreateParagraph());
+		logicDocument.SetDocPosType(docpostype_Content);
+		logicDocument.Content[0].MoveCursorToEndPos();
+		const controller = logicDocument.Footnotes;
+		const create = controller.CreateFootnote;
+		controller.CreateFootnote = function () {
+			const note = create.call(this);
+			note.LogicDocument = logicDocument;
+			return note;
+		};
+		const note = logicDocument.AddFootnote();
+		controller.CreateFootnote = create;
+		const marker = note.Content[0].Content[0].Content[0];
+		const copy = marker.constructor.prototype.Copy;
+		marker.constructor.prototype.Copy = function (options) {
+			const oldCopy = copy.call(this, options);
+			delete oldCopy.ClipboardText;
+			return oldCopy;
+		};
+		AscTest.SelectParagraphRange(note.Content[0], 0, 1);
+		let oldBinary;
+		try {
+			oldBinary = new AscCommon.CopyProcessor(AscTest.Editor).Start();
+		} finally {
+			marker.constructor.prototype.Copy = copy;
+		}
+		const html = document.createElement('div');
+		const paragraph = document.createElement('p');
+		paragraph.className = oldBinary;
+		paragraph.textContent = '1';
+		html.appendChild(paragraph);
+		const target = AscTest.CreateParagraph();
+		logicDocument.AddToContent(1, target);
+		AscTest.AddTextToParagraph(target, 'TARGET');
+		logicDocument.SetDocPosType(docpostype_Content);
+		AscTest.SelectParagraphRange(target, 0, 6);
+		const before = target.GetText();
+		AscTest.Editor.asc_PasteData(AscCommon.c_oAscClipboardDataFormat.HtmlElement, html,
+			undefined, undefined, undefined, function () {
+				assert.strictEqual(target.GetText(), before);
+				assert.ok(logicDocument.IsSelectionUse());
+				logicDocument.SetDocPosType(docpostype_Content);
+				AscTest.ClearDocument();
+				done();
+			});
+	});
+	for (const revision of [
+		{type: reviewtype_Add, move: null, name: 'insertion'},
+		{type: reviewtype_Remove, move: null, name: 'deletion'},
+		{type: reviewtype_Add, move: Asc.c_oAscRevisionsMove.MoveTo, name: 'move to'},
+		{type: reviewtype_Remove, move: Asc.c_oAscRevisionsMove.MoveFrom, name: 'move from'},
+	]) {
+		QUnit.test('old marker with ' + revision.name + ' revision keeps the target selection', function (assert) {
+			const done = assert.async();
+			AscTest.ClearDocument();
+			logicDocument.AddToContent(0, AscTest.CreateParagraph());
+			logicDocument.SetDocPosType(docpostype_Content);
+			logicDocument.Content[0].MoveCursorToEndPos();
+			const controller = logicDocument.Footnotes;
+			const create = controller.CreateFootnote;
+			controller.CreateFootnote = function () {
+				const note = create.call(this);
+				note.LogicDocument = logicDocument;
+				return note;
+			};
+			const note = logicDocument.AddFootnote();
+			controller.CreateFootnote = create;
+			const run = note.Content[0].Content[0];
+			const reviewInfo = new AscWord.ReviewInfo();
+			if (revision.move !== null)
+				reviewInfo.SetMove(revision.move);
+			run.SetReviewTypeWithInfo(revision.type, reviewInfo, false);
+			const runCopy = run.Copy;
+			if (revision.move !== null) {
+				run.Copy = function (...args) {
+					const copiedRun = runCopy.apply(this, args);
+					copiedRun.GetReviewInfo().SetMove(revision.move);
+					return copiedRun;
+				};
+			}
+			const marker = run.Content[0];
+			const copy = marker.constructor.prototype.Copy;
+			marker.constructor.prototype.Copy = function (options) {
+				const oldCopy = copy.call(this, options);
+				delete oldCopy.ClipboardText;
+				return oldCopy;
+			};
+			let oldBinary;
+			try {
+				AscTest.SelectParagraphRange(note.Content[0], 0, 1);
+				oldBinary = new AscCommon.CopyProcessor(AscTest.Editor).Start();
+			} finally {
+				run.Copy = runCopy;
+				if (revision.move !== null)
+					reviewInfo.SetMove(revision.move);
+				marker.constructor.prototype.Copy = copy;
+			}
+			const data = oldBinary.slice('docData;'.length);
+			const header = /^DOCY;v\d+;(\d+);/.exec(data);
+			const bytes = AscCommon.Base64.decode(data.slice(header[0].length), false, Number(header[1]));
+			const readLong = pos => (bytes[pos] | (bytes[pos + 1] << 8)
+				| (bytes[pos + 2] << 16) | (bytes[pos + 3] << 24)) >>> 0;
+			let documentOffset;
+			for (let pos = 1; pos < 1 + bytes[0] * 5; pos += 5) {
+				if (bytes[pos] === c_oSerTableTypes.Document)
+					documentOffset = readLong(pos + 1);
+			}
+			const paragraphOffset = documentOffset + 4;
+			const paragraphEnd = paragraphOffset + 5 + readLong(paragraphOffset + 1);
+			let firstContentType;
+			for (let pos = paragraphOffset + 5; pos < paragraphEnd; pos += 5 + readLong(pos + 1)) {
+				if (bytes[pos] === c_oSerParType.Content)
+					firstContentType = bytes[pos + 5];
+			}
+			assert.strictEqual(firstContentType, revision.move === Asc.c_oAscRevisionsMove.MoveTo
+				? c_oSerParType.MoveTo : revision.move === Asc.c_oAscRevisionsMove.MoveFrom
+					? c_oSerParType.MoveFrom : revision.type === reviewtype_Add
+						? c_oSerParType.Ins : c_oSerParType.Del);
+			assert.ok(AscCommonWord.IsLegacyNoteMarkerOnlyCopy(oldBinary.slice('docData;'.length)));
+			const target = AscTest.CreateParagraph();
+			logicDocument.AddToContent(1, target);
+			AscTest.AddTextToParagraph(target, 'TARGET');
+			logicDocument.SetDocPosType(docpostype_Content);
+			AscTest.SelectParagraphRange(target, 0, 6);
+			const before = target.GetText();
+			AscTest.Editor.asc_PasteData(AscCommon.c_oAscClipboardDataFormat.Internal, oldBinary,
+				undefined, undefined, undefined, function () {
+					assert.strictEqual(target.GetText(), before);
+					assert.ok(logicDocument.IsSelectionUse());
+					logicDocument.SetDocPosType(docpostype_Content);
+					AscTest.ClearDocument();
+					done();
+				});
+		});
+	}
+	QUnit.test('two old markers inside a hyperlink keep the target selection', function (assert) {
+		const done = assert.async();
+		AscTest.ClearDocument();
+		logicDocument.AddToContent(0, AscTest.CreateParagraph());
+		logicDocument.SetDocPosType(docpostype_Content);
+		logicDocument.Content[0].MoveCursorToEndPos();
+		const controller = logicDocument.Footnotes;
+		const create = controller.CreateFootnote;
+		controller.CreateFootnote = function () {
+			const note = create.call(this);
+			note.LogicDocument = logicDocument;
+			return note;
+		};
+		const note = logicDocument.AddFootnote();
+		controller.CreateFootnote = create;
+		const paragraph = note.Content[0];
+		const run = paragraph.Content[0];
+		const marker = run.Content[0];
+		run.AddToContent(1, marker.Copy());
+		const link = new ParaHyperlink();
+		link.SetParagraph(paragraph);
+		link.SetValue('https://example.test');
+		paragraph.RemoveFromContent(0, 1);
+		link.AddToContentToEnd(run);
+		paragraph.AddToContent(0, link);
+		const copy = marker.constructor.prototype.Copy;
+		marker.constructor.prototype.Copy = function (options) {
+			const oldCopy = copy.call(this, options);
+			delete oldCopy.ClipboardText;
+			return oldCopy;
+		};
+		let oldBinary;
+		try {
+			AscTest.SelectParagraphRange(paragraph, 0, 2);
+			oldBinary = new AscCommon.CopyProcessor(AscTest.Editor).Start();
+		} finally {
+			marker.constructor.prototype.Copy = copy;
+		}
+		assert.ok(AscCommonWord.IsLegacyNoteMarkerOnlyCopy(oldBinary.slice('docData;'.length)));
+		const target = AscTest.CreateParagraph();
+		logicDocument.AddToContent(1, target);
+		AscTest.AddTextToParagraph(target, 'TARGET');
+		logicDocument.SetDocPosType(docpostype_Content);
+		AscTest.SelectParagraphRange(target, 0, 6);
+		const before = target.GetText();
+		AscTest.Editor.asc_PasteData(AscCommon.c_oAscClipboardDataFormat.Internal, oldBinary,
+			undefined, undefined, undefined, function () {
+				assert.strictEqual(target.GetText(), before);
+				assert.ok(logicDocument.IsSelectionUse());
+				logicDocument.SetDocPosType(docpostype_Content);
+				AscTest.ClearDocument();
+				done();
+			});
+	});
+	QUnit.test('old marker with a selected paragraph boundary is not empty', function (assert) {
+		const done = assert.async();
+		AscTest.ClearDocument();
+		logicDocument.AddToContent(0, AscTest.CreateParagraph());
+		logicDocument.SetDocPosType(docpostype_Content);
+		logicDocument.Content[0].MoveCursorToEndPos();
+		const controller = logicDocument.Footnotes;
+		const create = controller.CreateFootnote;
+		controller.CreateFootnote = function () {
+			const note = create.call(this);
+			note.LogicDocument = logicDocument;
+			return note;
+		};
+		const note = logicDocument.AddFootnote();
+		controller.CreateFootnote = create;
+		const marker = note.Content[0].Content[0].Content[0];
+		const copy = marker.constructor.prototype.Copy;
+		marker.constructor.prototype.Copy = function (options) {
+			const oldCopy = copy.call(this, options);
+			delete oldCopy.ClipboardText;
+			return oldCopy;
+		};
+		AscTest.SelectParagraph(note.Content[0]);
+		let oldBinary;
+		try {
+			oldBinary = new AscCommon.CopyProcessor(AscTest.Editor).Start();
+		} finally {
+			marker.constructor.prototype.Copy = copy;
+		}
+		assert.notOk(AscCommonWord.IsLegacyNoteMarkerOnlyCopy(oldBinary.slice('docData;'.length)));
+		logicDocument.SetDocPosType(docpostype_Content);
+		logicDocument.Content[0].MoveCursorToEndPos();
+		AscTest.Editor.asc_PasteData(AscCommon.c_oAscClipboardDataFormat.Internal, oldBinary,
+			undefined, undefined, undefined, function () {
+				assert.strictEqual(logicDocument.Content.length, 2, 'selected paragraph boundary remains');
+				AscTest.ClearDocument();
+				done();
+			});
+	});
+	QUnit.test('the legacy marker probe skips comments before ordinary copied text', function (assert) {
+		AscTest.ClearDocument();
+		const paragraph = AscTest.CreateParagraph();
+		logicDocument.AddToContent(0, paragraph);
+		AscTest.AddTextToParagraph(paragraph, 'ordinary text');
+		const commentData = new AscCommon.CCommentData();
+		commentData.Set_Text('x'.repeat(16000));
+		const comment = new AscCommon.CComment(logicDocument.Comments, commentData);
+		logicDocument.Comments.Add(comment);
+		AscTest.SelectParagraph(paragraph);
+		const binary = new AscCommon.CopyProcessor(AscTest.Editor).Start().slice('docData;'.length);
+		assert.ok(binary.length > 16000, 'the clipboard contains the long comment');
+		const decode = AscCommon.Base64.decode;
+		let totalInput = 0;
+		AscCommon.Base64.decode = function (input, ...args) {
+			totalInput += input.length;
+			return decode.call(this, input, ...args);
+		};
+		try {
+			assert.notOk(AscCommonWord.IsLegacyNoteMarkerOnlyCopy(binary));
+		} finally {
+			AscCommon.Base64.decode = decode;
+			logicDocument.RemoveComment(comment.GetId(), false, false);
+		}
+		assert.ok(totalInput < binary.length / 2, 'the probe does not decode the comment');
+		AscTest.ClearDocument();
+	});
+	for (const isEndnote of [false, true]) {
+		QUnit.test('copying an outer ' + (isEndnote ? 'endnote' : 'footnote')
+			+ ' reference can be undone without orphan notes', function (assert) {
+			const done = assert.async();
+			AscTest.ClearDocument();
+			logicDocument.AddToContent(0, AscTest.CreateParagraph());
+			logicDocument.SetDocPosType(docpostype_Content);
+			logicDocument.Content[0].MoveCursorToEndPos();
+			const controller = isEndnote ? logicDocument.Endnotes : logicDocument.Footnotes;
+			const method = isEndnote ? 'CreateEndnote' : 'CreateFootnote';
+			const notes = isEndnote ? controller.Endnote : controller.Footnote;
+			const create = controller[method];
+			controller[method] = function () {
+				const note = create.call(this);
+				note.LogicDocument = logicDocument;
+				return note;
+			};
+			const note = isEndnote ? logicDocument.AddEndnote() : logicDocument.AddFootnote();
+			controller[method] = create;
+			const reference = note.Ref;
+			AscTest.AddTextToParagraph(note.Content[0], 'note text');
+			const body = logicDocument.Content[0];
+			AscTest.SelectParagraphRange(body, 0, 1);
+			const binary = new AscCommon.CopyProcessor(AscTest.Editor).Start();
+			assert.strictEqual(note.Ref, reference);
+			assert.notOk(AscCommonWord.IsLegacyNoteMarkerOnlyCopy(binary.slice('docData;'.length)));
+			body.MoveCursorToEndPos();
+			const before = Object.keys(notes).length;
+			AscTest.Editor.asc_PasteData(AscCommon.c_oAscClipboardDataFormat.Internal, binary,
+				undefined, undefined, undefined, function () {
+					assert.strictEqual(Object.keys(notes).length, before + 1);
+					const references = body.Content.flatMap(run => run.Content || [])
+						.filter(item => item.Type === (isEndnote ? para_EndnoteReference : para_FootnoteReference));
+					assert.strictEqual(references.length, 2);
+					assert.strictEqual(references[0].Footnote, note);
+					const pastedNote = references[1].Footnote;
+					assert.ok(pastedNote && pastedNote !== note);
+					assert.ok(pastedNote.Content[0].GetText().includes('note text'));
+					const pastedMarker = pastedNote.Content[0].Content.flatMap(run => run.Content || [])
+						.find(item => item.Type === (isEndnote ? para_EndnoteRef : para_FootnoteRef));
+					assert.strictEqual(pastedMarker.Footnote, pastedNote);
+					assert.strictEqual(pastedNote.Ref, references[1]);
+					logicDocument.Document_Undo();
+					assert.strictEqual(Object.keys(notes).length, before,
+						'undo removes the pasted note');
+					assert.strictEqual(note.Ref, reference);
+					const read = new AscCommon.PasteProcessor(AscTest.Editor, false, false, false, false)
+						.ReadFromBinary(binary.slice('docData;'.length));
+					const external = read.content[0].Content.flatMap(run => run.Content || [])
+						.find(item => item.Type === (isEndnote ? para_EndnoteReference : para_FootnoteReference));
+					const internal = external.Footnote.Content[0].Content.flatMap(run => run.Content || [])
+						.find(item => item.Type === (isEndnote ? para_EndnoteRef : para_FootnoteRef));
+					assert.strictEqual(internal.ClipboardText, undefined,
+						'a copied outer reference has no clipboard text inside its note');
+					logicDocument.SetDocPosType(docpostype_Content);
+					AscTest.ClearDocument();
+					done();
+				});
+		});
+	}
+	QUnit.test('old marker with neighboring text keeps its spaces and characters', function (assert) {
+		const done = assert.async();
+		AscTest.ClearDocument();
+		logicDocument.AddToContent(0, AscTest.CreateParagraph());
+		logicDocument.SetDocPosType(docpostype_Content);
+		logicDocument.Content[0].MoveCursorToEndPos();
+		const controller = logicDocument.Footnotes;
+		const create = controller.CreateFootnote;
+		controller.CreateFootnote = function () {
+			const note = create.call(this);
+			note.LogicDocument = logicDocument;
+			return note;
+		};
+		const note = logicDocument.AddFootnote();
+		controller.CreateFootnote = create;
+		AscTest.AddTextToParagraph(note.Content[0], ' ab');
+		const marker = note.Content[0].Content[0].Content[0];
+		const copy = marker.constructor.prototype.Copy;
+		marker.constructor.prototype.Copy = function (options) {
+			const oldCopy = copy.call(this, options);
+			delete oldCopy.ClipboardText;
+			return oldCopy;
+		};
+		AscTest.SelectParagraphRange(note.Content[0], 0, 4);
+		let oldBinary;
+		try {
+			oldBinary = new AscCommon.CopyProcessor(AscTest.Editor).Start();
+		} finally {
+			marker.constructor.prototype.Copy = copy;
+		}
+		assert.notOk(AscCommonWord.IsLegacyNoteMarkerOnlyCopy(oldBinary.slice('docData;'.length)));
+		logicDocument.SetDocPosType(docpostype_Content);
+		logicDocument.Content[0].MoveCursorToEndPos();
+		AscTest.Editor.asc_PasteData(AscCommon.c_oAscClipboardDataFormat.Internal, oldBinary,
+			undefined, undefined, undefined, function () {
+				const body = logicDocument.Content[0];
+				assert.ok(body.GetText().includes('  a'), 'selected spaces and text remain');
+				assert.notOk(body.Content.flatMap(run => run.Content || [])
+					.some(item => item.Type === marker.Type), 'old marker is absent from body');
+				const history = AscCommon.History;
+				const point = history.Points[history.Index];
+				history.CollaborativeEditing.Refresh_DCChanges();
+				const recipients = {};
+				for (const entry of point.Items.filter(item => item.Class.Parent === body && item.Data.Items)) {
+					const senderId = entry.Class.Get_Id();
+					if (!recipients[senderId]) {
+						const paragraph = AscTest.CreateParagraph();
+						recipients[senderId] = AscTest.CreateRun();
+						paragraph.AddToContent(0, recipients[senderId]);
+					}
+					const mappedSender = AscCommon.g_oTableId.map[senderId];
+					AscCommon.g_oTableId.map[senderId] = recipients[senderId];
+					try {
+						const remote = new AscCommon.CCollaborativeChanges();
+						assert.ok(remote.Set_FromUndoRedo(entry.Class, entry.Data, entry.Binary));
+						assert.ok(remote.Apply_Data());
+					} finally {
+						AscCommon.g_oTableId.map[senderId] = mappedSender;
+					}
+				}
+				const appliedText = body.Content.filter(run => recipients[run.Get_Id()])
+					.map(run => recipients[run.Get_Id()].GetText()).join('');
+				assert.ok(appliedText.includes('  a'));
+				assert.notOk(Object.values(recipients).some(run => run.Content
+					.some(item => item.Type === marker.Type)));
+				logicDocument.SetDocPosType(docpostype_Content);
+				AscTest.ClearDocument();
+				done();
+			});
+	});
+	for (const isEndnote of [false, true]) {
+		QUnit.test((isEndnote ? 'endnote' : 'footnote') + ' copy into the same note stays dynamic', function (assert) {
+			const done = assert.async();
+			AscTest.ClearDocument();
+			logicDocument.AddToContent(0, AscTest.CreateParagraph());
+			logicDocument.SetDocPosType(docpostype_Content);
+			logicDocument.Content[0].MoveCursorToEndPos();
+			const controller = isEndnote ? logicDocument.Endnotes : logicDocument.Footnotes;
+			const method = isEndnote ? 'CreateEndnote' : 'CreateFootnote';
+			const create = controller[method];
+			controller[method] = function () {
+				const note = create.call(this);
+				note.LogicDocument = logicDocument;
+				return note;
+			};
+			const note = isEndnote ? logicDocument.AddEndnote() : logicDocument.AddFootnote();
+			controller[method] = create;
+			const outerReference = note.Ref;
+			const paragraph = note.Content[0];
+			const markerType = paragraph.Content[0].Content[0].Type;
+			AscTest.SelectParagraphRange(paragraph, 0, 1);
+			const binary = new AscCommon.CopyProcessor(AscTest.Editor).Start();
+			paragraph.MoveCursorToEndPos();
+			logicDocument.SetDocPosType(isEndnote ? docpostype_Endnotes : docpostype_Footnotes);
+			AscTest.Editor.asc_PasteData(AscCommon.c_oAscClipboardDataFormat.Internal, binary,
+				undefined, undefined, undefined, function () {
+					logicDocument.Recalculate();
+					const markers = paragraph.Content.flatMap(run => run.Content || [])
+						.filter(item => item.Type === markerType);
+					assert.strictEqual(markers.length, 2);
+					assert.strictEqual(markers[1].Footnote, note);
+					assert.strictEqual(markers[1].Number, note.GetNumber());
+					assert.strictEqual(note.Ref, outerReference);
+					logicDocument.SetDocPosType(docpostype_Content);
+					AscTest.ClearDocument();
+					done();
+				});
+		});
+		QUnit.test('old ' + (isEndnote ? 'endnote' : 'footnote')
+			+ ' marker still pastes into its own note', function (assert) {
+			const done = assert.async();
+			AscTest.ClearDocument();
+			logicDocument.AddToContent(0, AscTest.CreateParagraph());
+			logicDocument.SetDocPosType(docpostype_Content);
+			logicDocument.Content[0].MoveCursorToEndPos();
+			const controller = isEndnote ? logicDocument.Endnotes : logicDocument.Footnotes;
+			const method = isEndnote ? 'CreateEndnote' : 'CreateFootnote';
+			const create = controller[method];
+			controller[method] = function () {
+				const note = create.call(this);
+				note.LogicDocument = logicDocument;
+				return note;
+			};
+			const note = isEndnote ? logicDocument.AddEndnote() : logicDocument.AddFootnote();
+			controller[method] = create;
+			const marker = note.Content[0].Content[0].Content[0];
+			const copy = marker.constructor.prototype.Copy;
+			marker.constructor.prototype.Copy = function (options) {
+				const oldCopy = copy.call(this, options);
+				delete oldCopy.ClipboardText;
+				return oldCopy;
+			};
+			AscTest.SelectParagraphRange(note.Content[0], 0, 1);
+			let oldBinary;
+			try {
+				oldBinary = new AscCommon.CopyProcessor(AscTest.Editor).Start();
+			} finally {
+				marker.constructor.prototype.Copy = copy;
+			}
+			note.Content[0].MoveCursorToEndPos();
+			logicDocument.SetDocPosType(isEndnote ? docpostype_Endnotes : docpostype_Footnotes);
+			AscTest.Editor.asc_PasteData(AscCommon.c_oAscClipboardDataFormat.Internal, oldBinary,
+				undefined, undefined, undefined, function () {
+					const markers = note.Content[0].Content.flatMap(run => run.Content || [])
+						.filter(item => item.Type === marker.Type);
+					assert.strictEqual(markers.length, 2);
+					assert.strictEqual(markers[1].Footnote, note);
+					logicDocument.SetDocPosType(docpostype_Content);
+					AscTest.ClearDocument();
+					done();
+				});
+		});
+		QUnit.test((isEndnote ? 'endnote' : 'footnote') + ' copy into another note uses its number', function (assert) {
+			const done = assert.async();
+			AscTest.ClearDocument();
+			logicDocument.AddToContent(0, AscTest.CreateParagraph());
+			logicDocument.SetDocPosType(docpostype_Content);
+			const body = logicDocument.Content[0];
+			body.MoveCursorToEndPos();
+			const controller = isEndnote ? logicDocument.Endnotes : logicDocument.Footnotes;
+			const method = isEndnote ? 'CreateEndnote' : 'CreateFootnote';
+			const create = controller[method];
+			controller[method] = function () {
+				const note = create.call(this);
+				note.LogicDocument = logicDocument;
+				return note;
+			};
+			const source = isEndnote ? logicDocument.AddEndnote() : logicDocument.AddFootnote();
+			const sourceRef = source.Ref;
+			AscTest.SelectParagraphRange(source.Content[0], 0, 1);
+			const binary = new AscCommon.CopyProcessor(AscTest.Editor).Start();
+			logicDocument.SetDocPosType(docpostype_Content);
+			body.MoveCursorToEndPos();
+			const target = isEndnote ? logicDocument.AddEndnote() : logicDocument.AddFootnote();
+			controller[method] = create;
+			const targetRef = target.Ref;
+			const paragraph = target.Content[0];
+			paragraph.MoveCursorToEndPos();
+			logicDocument.SetDocPosType(isEndnote ? docpostype_Endnotes : docpostype_Footnotes);
+			AscTest.Editor.asc_PasteData(AscCommon.c_oAscClipboardDataFormat.Internal, binary,
+				undefined, undefined, undefined, function () {
+					logicDocument.Recalculate();
+					const markers = paragraph.Content.flatMap(run => run.Content || [])
+						.filter(item => item.Type === (isEndnote ? para_EndnoteRef : para_FootnoteRef));
+					assert.strictEqual(markers.length, 2);
+					assert.strictEqual(markers[1].Footnote, target);
+					assert.strictEqual(markers[1].Number, target.GetNumber());
+					assert.strictEqual(markers[1].Copy().ClipboardText, markers[1].private_GetString());
+					assert.strictEqual(source.Ref, sourceRef);
+					assert.strictEqual(target.Ref, targetRef);
+					logicDocument.SetDocPosType(docpostype_Content);
+					AscTest.ClearDocument();
+					done();
+				});
+		});
+	}
+
+
 	QUnit.module("Word Copy/Paste Tests");
 });
 

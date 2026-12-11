@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html>
+<head>
+	<meta charset="UTF-8">
+	<title>Numeric chart point count</title>
+	<script src="../../../vendor/jquery.min.js"></script>
+	<script src="https://cdnjs.cloudflare.com/ajax/libs/qunit/2.16.0/qunit.min.js"></script>
+	<script src="../../../vendor/xregexp-all-min.js"></script>
+	<script>QUnit.config.autostart = false;
+		QUnit.config.filter = new URLSearchParams(location.search).get("filter") || (new URLSearchParams(location.search).get("suite") === "model"
+			? "Numeric chart point count" : "Chart geometry without stored point counts");</script>
+	<script src="../../../vendor/polyfill.js"></script>
+	<script src="../../../common/AllFonts.js"></script>
+	<script src="../../../deploy/sdkjs/word/sdk-all-min.js"></script>
+	<script src="../../../deploy/sdkjs/word/sdk-all.js"></script>
+	<script src="../../word/common/common.js"></script>
+	<script src="../../word/common/editor.js"></script>
+	<script src="../../word/common/document.js"></script>
+	<script src="../../word/common/measurer.js"></script>
+	<script src="point-count-fonts.js"></script>
+	<script src="point-count.js"></script>
+	<script>
+		$(function () {
+			(async function () {
+			AscTest.CreateLogicDocument();
+			if (new URLSearchParams(location.search).get("suite") !== "model") {
+				await initializeChartFonts();
+				await $.getScript("point-count-render.js");
+			}
+			QUnit.start();
+			})().catch(function (error) {
+				QUnit.test("Chart geometry without stored point counts setup", function (assert) {
+					assert.ok(false, error.stack);
+				});
+				QUnit.start();
+			});
+		});
+	</script>
+</head>
+<body>
+	<div id="qunit"></div>
+	<div id="qunit-fixture"></div>
+	<div id="editor_sdk"></div>
+</body>
+</html>

@@ -75,6 +75,14 @@ var Module=typeof Module!=="undefined"?Module:{};var moduleOverrides={};var key;
 
 
 self.spellchecker = null;
+
+function getSpellcheckerTime()
+{
+	if (self.performance && typeof self.performance.now == "function")
+		return self.performance.now();
+	return Date.now();
+}
+
 function onMessageEvent(data, port)
 {
     if (data.type == "init")
@@ -93,7 +101,7 @@ function onMessageEvent(data, port)
     if (!self.spellchecker)
         return;
 
-    self.spellchecker.messages.push(data);
+    self.spellchecker.messages.push({data: data, receivedAt: getSpellcheckerTime()});
     if (port)
         self.spellchecker.ports.push(port);
 
@@ -128,76 +136,80 @@ self.onEngineInit = function()
 	}
 };
 
+var DICTIONARY_LOADING = 0;
+var DICTIONARY_READY = 1;
+var DICTIONARY_FAILED = 2;
+var DICTIONARY_RETRY_DELAY = 60000;
+
 function Dictionary()
 {
 	this.dataAff = null;
 	this.dataDic = null;
-	this.status = 0;
+	this.status = DICTIONARY_LOADING;
+	this.requests = [];
 	this.id = 0;
 	this.language = null;
 
-	this.load_file = function(src, params)
+	this.load_file = function(src, dataField)
 	{
+		var dictionary = this;
 		var xhr = new XMLHttpRequest();
-		xhr.sender = this;
-		xhr.params = params;
-        xhr.open('GET', src, true);
-        xhr.responseType = 'arraybuffer';
-        if (xhr.overrideMimeType)
-            xhr.overrideMimeType('text/plain; charset=x-user-defined');
-        else
-            xhr.setRequestHeader('Accept-Charset', 'x-user-defined');
+		xhr.open('GET', src, true);
+		this.requests.push(xhr);
+		xhr.responseType = 'arraybuffer';
+		if (xhr.overrideMimeType)
+			xhr.overrideMimeType('text/plain; charset=x-user-defined');
+		else
+			xhr.setRequestHeader('Accept-Charset', 'x-user-defined');
 
-        xhr.onload = function()
-        {
-        	if (xhr.sender.status >= 2)
-        		return;
+		function fail()
+		{
+			if (dictionary.status != DICTIONARY_LOADING)
+				return;
 
-        	if (this.response && this.status == 200)
-            {
-                var uintData = new Uint8Array(this.response);
-                switch (this.params)
-                {
-                	case "aff":
-            		{
-            			this.sender.dataAff = uintData;
-            			break;
-            		}
-            		case "dic":
-            		{
-            			this.sender.dataDic = uintData;
-            			break;
-            		}
-            		default:
-            			break;
-                }
-                xhr.sender.status++;
-            }
+			dictionary.status = DICTIONARY_FAILED;
+			var requests = dictionary.requests;
+			dictionary.requests = [];
+			for (var index = 0; index < requests.length; index++)
+			{
+				var request = requests[index];
+				if (request != xhr && request.readyState != 4)
+					request.abort();
+			}
+			dictionary.freeUnusedData();
+			self.spellchecker.onDictionaryLoadFailure(dictionary);
+		}
 
-            if (xhr.sender.status == 2)
-            {
-            	self.spellchecker.onLoadDictionary(this.sender);
-            }
-        };
-        xhr.onerror = function()
-        {
-        	xhr.sender.status = 2;
-        	self.spellchecker.onLoadDictionary(this.sender);
-        };
+		xhr.onload = function()
+		{
+			if (dictionary.status != DICTIONARY_LOADING)
+				return;
 
-        xhr.send(null);
+			if (xhr.status != 200 || !xhr.response)
+			{
+				fail();
+				return;
+			}
+
+			dictionary[dataField] = new Uint8Array(xhr.response);
+			if (dictionary.dataAff && dictionary.dataDic)
+			{
+				dictionary.status = DICTIONARY_READY;
+				dictionary.requests = [];
+				self.spellchecker.onLoadDictionary(dictionary);
+			}
+		};
+		xhr.onerror = fail;
+		xhr.onabort = fail;
+		xhr.send(null);
 	};
 
 	this.load = function()
 	{
-		if (!this.language)
-		{
-			this.status = 2;
-			self.spellchecker.onLoadDictionary(this);
-			return;
-		}
-		this.load_file(self.spellchecker.languagesPath + "/" + this.language.aff, "aff");
-		this.load_file(self.spellchecker.languagesPath + "/" + this.language.dic, "dic");
+		var path = self.spellchecker.languagesPath + "/";
+		this.load_file(path + this.language.aff, "dataAff");
+		if (this.status == DICTIONARY_LOADING)
+			this.load_file(path + this.language.dic, "dataDic");
 	};
 
 	this.freeUnusedData = function()
@@ -211,8 +223,9 @@ function Dictionary()
 function Spellchecker()
 {
 	this.languagesPath = "";
-	this.languages = {};
-	this.readyLanguages = {};
+	this.languages = Object.create(null);
+	this.readyLanguages = Object.create(null);
+	this.dictionaryFailures = Object.create(null);
 	this.messages = [];
 	this.ports = [];
 	this.tmpStrings = new ArrayBuffer(1000);
@@ -270,13 +283,19 @@ function Spellchecker()
 		};
 	};
 
+	this.onDictionaryLoadFailure = function(dictionary)
+	{
+		var failedAt = getSpellcheckerTime();
+		if (this.messages.length && this.messages[0].receivedAt > failedAt)
+			failedAt = this.messages[0].receivedAt;
+		this.dictionaryFailures[dictionary.language.aff] = failedAt + DICTIONARY_RETRY_DELAY;
+		delete this.readyLanguages[dictionary.id];
+		this.checkMessage();
+	};
+
 	this.onLoadDictionary = function(dictionary)
 	{
-		if (!dictionary.dataAff || !dictionary.dataDic)
-		{
-			this.checkMessage();
-			return;
-		}
+		this.languageQueue.push(dictionary.id);
 
 		var aff_path = this.allocString(dictionary.id + ".aff");
 		var dic_path = this.allocString(dictionary.id + ".dic");
@@ -293,6 +312,7 @@ function Spellchecker()
 		this.freeString(dic_path);
 
 		dictionary.freeUnusedData();
+		delete this.dictionaryFailures[dictionary.language.aff];
 
 		this.checkMessage();
 	};
@@ -302,42 +322,32 @@ function Spellchecker()
 		if (0 == this.messages.length || !self.engineInit)
 			return;
 
-		var m = this.messages[0];
-		var isReady = true;
+		var message = this.messages[0];
+		var m = message.data;
 		for (var indexLang = 0, lenLangs = m.usrLang.length; indexLang < lenLangs; indexLang++)
 		{
 			var lang_key = "" + m.usrLang[indexLang];
+			var language = this.languages[lang_key];
+			if (!language)
+				continue;
+
 			var readyLang = this.readyLanguages[lang_key];
 			if (!readyLang)
 			{
-				// start loading
+				var retryAt = this.dictionaryFailures[language.aff];
+				if (retryAt !== undefined && message.receivedAt < retryAt)
+					continue;
+
 				var langToReady = new Dictionary();
 				langToReady.id = lang_key;
-				langToReady.language = this.languages[lang_key];
+				langToReady.language = language;
 				this.readyLanguages[lang_key] = langToReady;
-				this.languageQueue.push(lang_key); // push lang info into the queue
 				langToReady.load();
+				return;
+			}
 
-				isReady = false;
-				break;
-			}
-			else if (readyLang.status != 2)
-			{
-				// waiting
-				isReady = false;
-				break;
-			}
-			else
-			{
-				// all ready.
-				continue;	
-			}
-		}
-
-		if (!isReady)
-		{
-			// waiting
-			return;
+			if (readyLang.status != DICTIONARY_READY)
+				return;
 		}
 
 		switch (m.type)
@@ -515,9 +525,16 @@ function Spellchecker()
 		var curLang = "";		
 		for (var i = 0; i < len; i++)
 		{
-			if (curLang != ("" + data.usrLang[i]))
+			var lang_key = "" + data.usrLang[i];
+			if (!this.readyLanguages[lang_key])
 			{
-				curLang = "" + data.usrLang[i];
+				data.usrCorrect[i] = true;
+				continue;
+			}
+
+			if (curLang != lang_key)
+			{
+				curLang = lang_key;
 				var aff = this.allocString(curLang + ".aff");
 				var dic = this.allocString(curLang + ".dic");
 				ret = Module._Spellchecker_Load(this.engine, aff, dic);
@@ -541,9 +558,16 @@ function Spellchecker()
 		var curLang = "";		
 		for (var i = 0; i < len; i++)
 		{
-			if (curLang != ("" + data.usrLang[i]))
+			var lang_key = "" + data.usrLang[i];
+			if (!this.readyLanguages[lang_key])
 			{
-				curLang = "" + data.usrLang[i];
+				data.usrSuggest[i] = [];
+				continue;
+			}
+
+			if (curLang != lang_key)
+			{
+				curLang = lang_key;
 				var aff = this.allocString(curLang + ".aff");
 				var dic = this.allocString(curLang + ".dic");
 

@@ -98,6 +98,26 @@ function arrReverse(arr) {
 	return newarr;
 }
 
+function createPointLookup(points) {
+	var pointsByIdx = null;
+	return function (index) {
+		var point = points[index];
+		if (point && point.idx === index) {
+			return point;
+		}
+		if (!pointsByIdx) {
+			pointsByIdx = Object.create(null);
+			for (var i = 0; i < points.length; ++i) {
+				point = points[i];
+				if (AscFormat.isRealNumber(point.idx) && !pointsByIdx[point.idx]) {
+					pointsByIdx[point.idx] = point;
+				}
+			}
+		}
+		return pointsByIdx[index] || null;
+	};
+}
+
 //*****MAIN*****
 function CChartsDrawer()
 {
@@ -1708,11 +1728,12 @@ CChartsDrawer.prototype =
 								if (!valPts || !valPts.length || seria.isHidden === true || valPts.length < 2) {
 									continue;
 								}
-								this.upDownBars.provideInfo(valNumCache.ptCount, subType, charts[i].upDownBars);
+								const valPtCount = valNumCache.getPtCount();
+								this.upDownBars.provideInfo(valPtCount, subType, charts[i].upDownBars);
 
 								for (let k = 0; k < valPts.length; k++) {
 									let index = counter !== null ? counter++ : valPts[k].idx;
-									if (index !== valPts[k].idx && index < valNumCache.ptCount) {
+									if (index !== valPts[k].idx && index < valPtCount) {
 										k -= 1;
 										this.upDownBars.addCoordinate(charts[i].Id, index, 0, j);
 									} else {
@@ -1754,7 +1775,7 @@ CChartsDrawer.prototype =
 								}
 
 								if (counter !== null) {
-									const ptCount = catNumCache ? catNumCache.ptCount : valNumCache.ptCount;
+									const ptCount = catNumCache ? catNumCache.getPtCount() : valNumCache.getPtCount();
 									for (let k = 0; k < ptCount; k++) {
 										const statement1 = catIterator < targetPts.length;
 										const statement2 = valIterator < valPts.length;
@@ -1940,35 +1961,22 @@ CChartsDrawer.prototype =
 			}
 		};
 
-		const findErrBarIdx = function (_seria, isHorAxis) {
+		const findErrBar = function (_seria, isHorAxis) {
 			const errBars = Array.isArray(_seria.errBars) ? _seria.errBars : null;
 			if (errBars) {
 				for (let i = 0; i < errBars.length; i++) {
 					if (isHorAxis && (errBars[i].errDir === AscFormat.st_errdirX || errBars[i].errDir === null)) {
-						return i;
+						return errBars[i];
 					}
 					if (!isHorAxis && (errBars[i].errDir === AscFormat.st_errdirY || errBars[i].errDir === null)) {
-						return i;
+						return errBars[i];
 					}
 				}
 			}
 			return null;
 		}
 
-		let calcErrValues = function (_seria, _l, _col, isHorAxis) {
-			if (!_seria.errBars) {
-				return;
-			}
-
-			// either horAxis with horErrbars or vertAxis with vertErrBars
-			const errBarIdx = findErrBarIdx(_seria, isHorAxis);
-
-			if (errBarIdx === null) {
-				return;
-			}
-
-			const errBar = _seria.errBars[errBarIdx];
-			var oErrVal = t.errBars.calculateErrVal(chart, _l, errBarIdx, _col);
+		let calcErrValues = function (errBar, oErrVal) {
 			if (oErrVal) {
 				var pointVal;
 				if (null !== oErrVal.startVal) {
@@ -2029,7 +2037,9 @@ CChartsDrawer.prototype =
 
 					var n = 0;
 					arrValues[numSeries] = [];
-					for (var col = 0; col < numCache.ptCount; col++) {
+					const errBar = findErrBar(seria, isHorAxis);
+					const calculateErrVal = errBar && t.errBars.createErrBarValueCalculator(chart, l, errBar);
+					for (var col = 0, count = numCache.getPtCount(); col < count; col++) {
 						var curPoint = numCache.pts[col];
 
 						//condition added so that charts with data having min/max and empty cells are rendered correctly
@@ -2048,7 +2058,9 @@ CChartsDrawer.prototype =
 							isEn = true;
 						}
 
-						calcErrValues(seria, l, col, isHorAxis);
+						if (calculateErrVal) {
+							calcErrValues(errBar, calculateErrVal(col));
+						}
 
 						if (!isNaN(value) && value > max) {
 							max = value;
@@ -2090,7 +2102,7 @@ CChartsDrawer.prototype =
 						const seria = series[i];
 						if (seria) {
 							numCache = t.getNumCache(seria.val);
-							const ptCount = numCache && AscFormat.isRealNumber(numCache.ptCount) ? numCache.ptCount : 0;
+							const ptCount = numCache ? numCache.getPtCount() : 0;
 							// trendline can affect max value
 							const trendline = seria.getLastTrendline();
 							const newMin = trendline && trendline.backward && ptCount > 1 ? min - Math.floor(trendline.backward) : ptCount;
@@ -2113,9 +2125,13 @@ CChartsDrawer.prototype =
 					continue;
 				}
 
+				const errBar = findErrBar(series[l], isHorAxis);
+				const calculateErrVal = errBar && t.errBars.createErrBarValueCalculator(chart, l, errBar);
 				for (var j = 0; j < yNumCache.ptCount; ++j) {
 					var val = t._getScatterPointVal(series[l], j);
-					calcErrValues(series[l], l, j, isHorAxis);
+					if (calculateErrVal) {
+						calcErrValues(errBar, calculateErrVal(j));
+					}
 					if(val) {
 						addValues(val.x, val.y);
 						newArr[l][j] = [val.x, val.y];
@@ -3063,8 +3079,9 @@ CChartsDrawer.prototype =
 			}
 
 			//draw point
+			var getPoint = numCache && numCache.pts ? createPointLookup(numCache.pts) : null;
 			for (var k = 0; k < paths.points[i].length; k++) {
-				var numPoint = numCache ? numCache.getPtByIndex(k) : null;
+				var numPoint = getPoint ? getPoint(k) : null;
 				if (numPoint) {
 					markerBrush = numPoint.compiledMarker ? numPoint.compiledMarker.brush : null;
 					markerPen = numPoint.compiledMarker ? numPoint.compiledMarker.pen : null;
@@ -3841,8 +3858,11 @@ CChartsDrawer.prototype =
 				if (AscDFH.historyitem_type_PieChart === typeChart) {
 					ptCount = 1;
 				} else {
-					if (numCache && (ptCount === undefined || ptCount < numCache.ptCount)) {
-						ptCount = numCache.ptCount;
+					if (numCache) {
+						var cachePtCount = numCache.getPtCount();
+						if (ptCount === undefined || ptCount < cachePtCount) {
+							ptCount = cachePtCount;
+						}
 					}
 				}
 
@@ -4875,6 +4895,23 @@ CChartsDrawer.prototype =
 		}
 
 		return res;
+	},
+
+	getSeriesPointRange: function (seria, bXVal) {
+		if (!seria) {
+			return 0;
+		}
+
+		var numCache = this.getNumCache(seria.val || (bXVal ? seria.xVal : seria.yVal));
+		if (!numCache && bXVal && !seria.val) {
+			// Implicit X values are numbered by the Y range.
+			numCache = this.getNumCache(seria.yVal);
+		}
+		if (numCache) {
+			return numCache.getPtCount();
+		}
+
+		return seria.getValuesCount ? seria.getValuesCount() : 0;
 	},
 
 	getHorizontalPoints: function (chartSpace) {
@@ -6242,7 +6279,7 @@ CChartsDrawer.prototype =
 		return res;
 	},
 
-	getValWithStacked: function (ser, val, oChart) {
+	getValWithStacked: function (ser, val, oChart, getPoint = this.getPointByIndex) {
 		var grouping = this.getChartGrouping(oChart);
 		var res = null;
 
@@ -6251,7 +6288,7 @@ CChartsDrawer.prototype =
 			for (i = 0; i <= ser; i++) {
 				oSer = oChart.series[i];
 				if (oSer) {
-					point = this.getPointByIndex(oSer, val);
+					point = getPoint.call(this, oSer, val);
 					if (point) {
 						if (!res) {
 							res = 0;
@@ -6265,7 +6302,7 @@ CChartsDrawer.prototype =
 			for (i = 0; i <= oChart.series.length; i++) {
 				oSer = oChart.series[i];
 				if (oSer) {
-					point = this.getPointByIndex(oSer, val);
+					point = getPoint.call(this, oSer, val);
 					if (point) {
 						if (!res) {
 							res = 0;
@@ -6278,7 +6315,7 @@ CChartsDrawer.prototype =
 			for (i = 0; i <= ser; i++) {
 				oSer = oChart.series[i];
 				if (oSer) {
-					point = this.getPointByIndex(oSer, val);
+					point = getPoint.call(this, oSer, val);
 					if (point) {
 						if (!res) {
 							res = 0;
@@ -6294,7 +6331,7 @@ CChartsDrawer.prototype =
 			}
 		} else {
 			oSer = oChart.series[ser];
-			point = this.getPointByIndex(oSer, val);
+			point = getPoint.call(this, oSer, val);
 			if (point) {
 				res = point.val;
 			}
@@ -6303,11 +6340,11 @@ CChartsDrawer.prototype =
 		return res;
 	},
 
-	getValWithoutStacked: function (ser, val, oChart, bXVal) {
+	getValWithoutStacked: function (ser, val, oChart, bXVal, getPoint = this.getPointByIndex) {
 		var res = null;
 
 		var oSer = oChart.series[ser];
-		var point = this.getPointByIndex(oSer, val, bXVal);
+		var point = getPoint.call(this, oSer, val, bXVal);
 		if (point) {
 			res = point.val;
 		}
@@ -6315,7 +6352,7 @@ CChartsDrawer.prototype =
 		return res;
 	},
 
-	getValWithPercent: function (ser, val, oChart) {
+	getValWithPercent: function (ser, val, oChart, getPoint = this.getPointByIndex) {
 		var grouping = this.getChartGrouping(oChart);
 		var res = null;
 
@@ -6325,7 +6362,7 @@ CChartsDrawer.prototype =
 			for (i = 0; i <= oChart.series.length; i++) {
 				oSer = oChart.series[i];
 				if (oSer) {
-					point = this.getPointByIndex(oSer, val);
+					point = getPoint.call(this, oSer, val);
 					if (point) {
 						sumVal += Math.abs(point.val);
 					}
@@ -6334,7 +6371,7 @@ CChartsDrawer.prototype =
 
 			oSer = oChart.series[ser];
 			if (oSer) {
-				point = this.getPointByIndex(oSer, val);
+				point = getPoint.call(this, oSer, val);
 				if (point) {
 					if (!res) {
 						res = 0;
@@ -9048,7 +9085,14 @@ drawLineChart.prototype = {
 			return;
 		}
 		// this.upDownBars.draw();
-		var points, y, x, val, seria, dataSeries, compiledMarkerSize, compiledMarkerSymbol, idx, numCache, idxPoint;
+		var points, y, x, val, seria, compiledMarkerSize, compiledMarkerSymbol, numCache, idxPoint;
+		const chart3d = this.cChartDrawer.nDimensionCount === 3;
+		const mergeableAxis = chart3d && this.catAx.getObjectType() === AscDFH.historyitem_type_CatAx;
+		this.pointLookups = [];
+		for (var s = 0; s < this.chart.series.length; s++) {
+			var seriesCache = this.cChartDrawer.getNumCache(this.chart.series[s].val);
+			this.pointLookups[s] = seriesCache ? createPointLookup(seriesCache.pts) : null;
+		}
 		for (var i = 0; i < this.chart.series.length; i++) {
 
 			seria = this.chart.series[i];
@@ -9059,9 +9103,12 @@ drawLineChart.prototype = {
 				continue;
 			}
 
-			dataSeries = numCache.pts;
+			const brush = seria.brush || seria.compiledSeriesBrush;
+			const mergeBlanks = mergeableAxis && !seria.isHidden && brush && brush.fill &&
+				brush.fill.type === Asc.c_oAscFill.FILL_TYPE_SOLID &&
+				(brush.transparent == null || brush.transparent === 255) && brush.getRGBAColor().A === 255;
 
-			for (var n = 0; n < numCache.ptCount; n++) {
+			for (var n = 0, count = numCache.getPtCount(); n < count; n++) {
 				//calculate values
 				//using n for search - idx with 0 index may not exist, but point at zero position needs to be drawn
 				val = this._getYVal(n, i);
@@ -9083,17 +9130,18 @@ drawLineChart.prototype = {
 					points[i] = [];
 				}
 
-				idxPoint = this.cChartDrawer.getIdxPoint(seria, n);
+				idxPoint = this._getPointForIndex(i, n);
 				compiledMarkerSize = idxPoint && idxPoint.compiledMarker && idxPoint.compiledMarker.size ? idxPoint.compiledMarker.size : null;
 				compiledMarkerSymbol = idxPoint && idxPoint.compiledMarker && AscFormat.isRealNumber(idxPoint.compiledMarker.symbol) ? idxPoint.compiledMarker.symbol : null;
 
 				if (val != null && ((isLog && val !== 0) || !isLog)) {
-					this.paths.points[i][n] = this.cChartDrawer.calculatePoint(x, y, compiledMarkerSize, compiledMarkerSymbol);
+					this.paths.points[i][n] = !chart3d || idxPoint
+						? this.cChartDrawer.calculatePoint(x, y, compiledMarkerSize, compiledMarkerSymbol) : null;
 					let errBars = this.chart.series[i].errBars[0];
 					if (errBars) {
 						this.cChartDrawer.errBars.putPoint(x, y, val, null,  seria.idx, n);
 					}
-					points[i][n] = {x: x, y: y};
+					points[i][n] = {x: x, y: y, mergeableBlank: mergeBlanks && !idxPoint};
 				} else {
 					this.paths.points[i][n] = null;
 					points[i][n] = null;
@@ -9138,8 +9186,21 @@ drawLineChart.prototype = {
 				}
 
 				let curPoint = points[i][n];
-				let nextPoint = AscFormat.DISP_BLANKS_AS_SPAN === this.cChartSpace.chart.dispBlanksAs && !chart3d ? this.cChartDrawer.getNextArrElem(points[i], n) : points[i][n+1];
-				if (curPoint != null && nextPoint != null) {
+				if (curPoint == null) {
+					continue;
+				}
+				let nextIndex = n + 1;
+				if (curPoint.mergeableBlank && Number.isFinite(curPoint.y)) {
+					// A blank in one series can still change height when another series has a value.
+					while (points[i][nextIndex] && points[i][nextIndex].mergeableBlank &&
+						points[i][nextIndex].y === curPoint.y) {
+						++nextIndex;
+					}
+					nextIndex = Math.max(n + 1, nextIndex - 1);
+				}
+				let nextPoint = AscFormat.DISP_BLANKS_AS_SPAN === this.cChartSpace.chart.dispBlanksAs && !chart3d
+					? this.cChartDrawer.getNextArrElem(points[i], n) : points[i][nextIndex];
+				if (nextPoint != null) {
 					if (chart3d) {
 						x = curPoint.x * this.chartProp.pxToMM;
 						y = curPoint.y * this.chartProp.pxToMM;
@@ -9167,6 +9228,7 @@ drawLineChart.prototype = {
 						point8 = this.cChartDrawer._convertAndTurnPoint(x, y + widthLine, diffGapDepth + depthSer + serDiff * i);
 
 						this.paths.series[i][n] = this.cChartDrawer.calculateRect3D([point1, point2, point3, point4, point5, point6, point7, point8]);
+						n = nextIndex - 1;
 					} else if (isSplineLine) {
 						x = points[i][n - 1] ? n - 1 : 0;
 						y = this._getYVal(x, i);
@@ -9300,6 +9362,11 @@ drawLineChart.prototype = {
 		this.cChartDrawer.drawPathsPoints(this.paths, this.chart.series);
 	},
 
+	_getPointForIndex: function (i, n) {
+		var lookup = this.pointLookups ? this.pointLookups[i] : null;
+		return lookup ? lookup(n) : this.cChartDrawer.getPointByIndex(this.chart.series[i], n);
+	},
+
 	_getYVal: function (n, i) {
 		var tempVal;
 		var val = 0;
@@ -9307,7 +9374,7 @@ drawLineChart.prototype = {
 		var k;
 		if (this.subType === "stacked") {
 			for (k = 0; k <= i; k++) {
-				idxPoint = this.cChartDrawer.getPointByIndex(this.chart.series[k], n);
+				idxPoint = this._getPointForIndex(k, n);
 				tempVal = idxPoint ? parseFloat(idxPoint.val) : 0;
 				if (tempVal) {
 					val += tempVal;
@@ -9316,7 +9383,7 @@ drawLineChart.prototype = {
 		} else if (this.subType === "stackedPer") {
 			var sumVal = 0;
 			for (k = 0; k < this.chart.series.length; k++) {
-				idxPoint = this.cChartDrawer.getPointByIndex(this.chart.series[k], n);
+				idxPoint = this._getPointForIndex(k, n);
 				//TODO currently drawing continuous line, if need to break - don't use 0
 				tempVal = idxPoint ? parseFloat(idxPoint.val) : 0;
 				if (tempVal) {
@@ -9332,7 +9399,7 @@ drawLineChart.prototype = {
 				val = val / sumVal;
 			}
 		} else {
-			idxPoint = this.cChartDrawer.getPointByIndex(this.chart.series[i], n);
+			idxPoint = this._getPointForIndex(i, n);
 			//TODO blank SPAN option
 			var dispBlanksAs =  this.cChartSpace.chart.dispBlanksAs;
 			if(idxPoint) {
@@ -9392,109 +9459,81 @@ drawLineChart.prototype = {
 	},
 
 	_drawLines3D: function () {
+		if (!this.paths.series) {
+			return;
+		}
 		var t = this;
+		const faceStyles = new Map();
+		var pointLookups = [];
+		for (var s = 0; s < this.chart.series.length; ++s) {
+			var seriesCache = this.chart.series[s].val && this.chart.series[s].val.getNumCache();
+			pointLookups[s] = seriesCache && seriesCache.pts ? createPointLookup(seriesCache.pts) : null;
+		}
 
 		var drawVerges = function (j, i) {
 			var brush, pen, seria;
 
 			seria = t.chart.series[j];
-			brush = seria.brush;
-			pen = seria.pen;
+			brush = seria.brush || seria.compiledSeriesBrush;
+			pen = seria.pen || seria.compiledSeriesPen;
 
 			var numCache = seria.val && seria.val.getNumCache();
-			if (t.paths.series[j] && t.paths.series[j][i] && numCache && numCache.pts[i]) {
-				if (numCache.pts && numCache.pts[i] && numCache.pts[i].pen) {
-					pen = numCache.pts[i].pen;
+			if (t.paths.series[j] && t.paths.series[j][i] && numCache) {
+				var point = pointLookups[j] ? pointLookups[j](i) : null;
+				if (point && point.pen) {
+					pen = point.pen;
 				}
-				if (numCache.pts && numCache.pts[i] && numCache.pts[i].brush) {
-					brush = numCache.pts[i].brush;
+				if (point && point.brush) {
+					brush = point.brush;
 				}
 
 				for (var k = 0; k < t.paths.series[j][i].length; k++) {
-					t._drawLine3D(t.paths.series[j][i][k], pen, brush, k);
+					t._drawLine3D(t.paths.series[j][i][k], pen, brush, k, faceStyles);
 				}
 			}
 		};
 
 
-		//draw by series
-		var onSeries = function (onlyLessNull) {
-			var drawNeedVerge = function () {
-				for (var j = 0; j < t.paths.series.length; j++) {
-					for (var i = 0; i < t.ptCount; i++) {
-						drawVerges(j, i, onlyLessNull);
-					}
-				}
-			};
-
-			drawNeedVerge();
-		};
-
-
-		var reverseSeriesOnSeries = function (onlyLessNull) {
-			var drawNeedVerge = function () {
-				for (var j = t.paths.series.length - 1; j >= 0; j--) {
-					if (!t.paths.series) {
-						return;
-					}
-
-					for (var i = 0; i < t.ptCount; i++) {
-						drawVerges(j, i, onlyLessNull);
-					}
-				}
-			};
-
-			drawNeedVerge();
-		};
-
-
-		if (!this.cChartDrawer.processor3D.view3D.getRAngAx()) {
-			var angle = Math.abs(this.cChartDrawer.processor3D.angleOy);
-			if (angle > Math.PI / 2 && angle < 3 * Math.PI / 2) {
-				onSeries();
-			} else {
-				reverseSeriesOnSeries();
+		const reverse = this.cChartDrawer.processor3D.view3D.getRAngAx() ||
+			!(Math.abs(this.cChartDrawer.processor3D.angleOy) > Math.PI / 2 &&
+				Math.abs(this.cChartDrawer.processor3D.angleOy) < 3 * Math.PI / 2);
+		for (let s = 0; s < this.paths.series.length; ++s) {
+			const j = reverse ? this.paths.series.length - 1 - s : s;
+			if (!this.paths.series[j]) {
+				continue;
 			}
-		} else {
-			reverseSeriesOnSeries();
+			for (const key of Object.keys(this.paths.series[j])) {
+				const i = Number(key);
+				if (i < this.ptCount) {
+					drawVerges(j, i);
+				}
+			}
 		}
 	},
 
-	_drawLine3D: function (path, pen, brush, k) {
-		//darkening of side faces
-		//in Excel side faces are always dark, front and back faces are light
-
-		//todo possibly should check fill.type for FILL_TYPE_NOFILL and draw borders separately if they are set!
-		//brush = pen.Fill;
-
-		if (k !== 2) {
-			var props = this.cChartSpace.getParentObjects();
-			var duplicateBrush = brush.createDuplicate();
-			var cColorMod = new AscFormat.CColorMod;
-
-			cColorMod.name = "shade";
-			if (k === 1 || k === 4) {
-				cColorMod.val = 45000;
-			} else {
-				cColorMod.val = 35000;
+	_drawLine3D: function (path, pen, brush, k, faceStyles) {
+		if (!AscFormat.isRealNumber(path)) {
+			return;
+		}
+		const shade = k === 2 ? 0 : (k === 1 || k === 4 ? 45000 : 35000);
+		if (!faceStyles.has(brush)) {
+			faceStyles.set(brush, new Map());
+		}
+		const styles = faceStyles.get(brush);
+		if (!styles.has(shade)) {
+			let fill = brush;
+			if (shade) {
+				const props = this.cChartSpace.getParentObjects();
+				fill = brush.createDuplicate();
+				fill.addColorMod(new AscFormat.CColorMod("shade", shade));
+				fill.calculate(props.theme, props.slide, props.layout, props.master, new AscFormat.CUniColor().RGBA,
+					this.cChartSpace.clrMapOvr);
 			}
-
-			this._addColorMods(cColorMod, duplicateBrush);
-
-			duplicateBrush.calculate(props.theme, props.slide, props.layout, props.master, new AscFormat.CUniColor().RGBA, this.cChartSpace.clrMapOvr);
-			pen = AscFormat.CreatePenFromParams(duplicateBrush, undefined, undefined, undefined, undefined, 0.1);
-
-			this.cChartDrawer.drawPath(path, pen, duplicateBrush);
-		} else {
-			pen = AscFormat.CreatePenFromParams(brush, undefined, undefined, undefined, undefined, 0.1);
-			this.cChartDrawer.drawPath(path, pen, brush);
+			styles.set(shade, {brush: fill, pen: AscFormat.CreatePenFromParams(fill, undefined, undefined, undefined,
+				undefined, 0.1)});
 		}
-	},
-
-	_addColorMods: function (cColorMod, duplicateBrush) {
-		if (duplicateBrush) {
-			duplicateBrush.addColorMod(cColorMod);
-		}
+		const style = styles.get(shade);
+		this.cChartDrawer.drawPath(path, style.pen, style.brush);
 	}
 };
 
@@ -12172,6 +12211,21 @@ drawHBarChart.prototype = {
 
 };
 
+function getPiePointsInRange(numCache) {
+	const count = numCache.getPtCount();
+	const points = new Map();
+	const stored = numCache.pts;
+	for (let position = 0; position < stored.length; ++position) {
+		const point = stored[position];
+		const index = point.idx;
+		if (Number.isInteger(index) && index >= 0 && index < count &&
+			(position === index || !points.has(index))) {
+			points.set(index, point);
+		}
+	}
+	return Array.from(points.values()).sort((first, second) => first.idx - second.idx);
+}
+
 /** @constructor */
 function drawPieChart(chart, chartsDrawer) {
 	this.chartProp = chartsDrawer.calcProp;
@@ -12221,18 +12275,17 @@ drawPieChart.prototype = {
 
 	_drawPie: function () {
 		var numCache = this._getFirstRealNumCache(true);
-		if(!numCache) {
+		const paths = this.paths.series;
+		if (!numCache || !paths) {
 			return;
 		}
 
-		var brush, pen, val, path;
-		for (var i = numCache.ptCount - 1; i >= 0; i--) {
-			var point = numCache.getPtByIndex(i);
-			brush = point ? point.brush : null;
-			pen = point ? point.pen : null;
-			path = this.paths.series[i];
-
-			this.cChartDrawer.drawPath(path, pen, brush);
+		const getPoint = createPointLookup(numCache.pts);
+		const indexes = Object.keys(paths);
+		for (let i = indexes.length - 1; i >= 0; --i) {
+			const index = Number(indexes[i]);
+			const point = getPoint(index);
+			this.cChartDrawer.drawPath(paths[index], point ? point.pen : null, point ? point.brush : null);
 		}
 	},
 
@@ -12279,13 +12332,14 @@ drawPieChart.prototype = {
 		if (nParentExplosion) {
 			radius = radius / (1 + nParentExplosion / 100);
 		}
-		for (var i = numCache.ptCount - 1; i >= 0; i--) {
-			var point = numCache.getPtByIndex(i);
-			var val = point ? point.val : 0;
-			angle = Math.abs((parseFloat(val / sumData)) * (Math.PI * 2));;
+		const points = getPiePointsInRange(numCache);
+		for (let i = points.length - 1; i >= 0; --i) {
+			const point = points[i];
+			const index = point.idx;
+			angle = Math.abs(point.val / sumData * (Math.PI * 2));
 
 			// get the explosion value
-			nExplosion = getExplosion(_series[0].dPt && _series[0].dPt[i] && _series[0].dPt[i].explosion, nParentExplosion);
+			nExplosion = getExplosion(_series[0].dPt && _series[0].dPt[index] && _series[0].dPt[index].explosion, nParentExplosion);
 			// find the explosion value relative to the radius lenght
 			fExplosionLenght = nExplosion * radius / 100;
 
@@ -12311,9 +12365,9 @@ drawPieChart.prototype = {
 			}
 			if (sumData === 0)//TODO should review
 			{
-				this.paths.series[i] = this._calculateEmptySegment(radius, xCenter, yCenter);
+				this.paths.series[index] = this._calculateEmptySegment(radius, xCenter, yCenter);
 			} else {
-				this.paths.series[i] = this._calculateSegment(angle,  radius,  xCenter + xExplosion, yCenter - yExplosion);
+				this.paths.series[index] = this._calculateSegment(angle,  radius,  xCenter + xExplosion, yCenter - yExplosion);
 			}
 
 			// add angle to the start angle
@@ -12548,6 +12602,9 @@ drawPieChart.prototype = {
 	},
 
 	_calculateDLbl: function (chartSpace, ser, val, bLayout) {
+		if (!this.paths.series) {
+			return;
+		}
 		var pxToMm = this.chartProp.pxToMM;
 
 		//TODO implement via idx like in drawDoughnutChart!!!
@@ -12773,17 +12830,17 @@ drawPieChart.prototype = {
 		this.angleFor3D = Math.PI / 2 - startAngle3D;
 		startAngle = startAngle + Math.PI / 2;
 
-		for (var i = numCache.ptCount - 1; i >= 0; i--) {
-			var point = numCache.getPtByIndex(i);
-			var val = point ? point.val : 0;
-			var partOfSum = val / sumData;
+		const points = getPiePointsInRange(numCache);
+		if (!points.length) {
+			return;
+		}
+		this.paths.series = [];
+		for (let i = points.length - 1; i >= 0; --i) {
+			const point = points[i];
+			var partOfSum = point.val / sumData;
 			var swapAngle = Math.abs((parseFloat(partOfSum)) * (Math.PI * 2));
 
-			if (!this.paths.series) {
-				this.paths.series = [];
-			}
-
-			this.paths.series[i] = this._calculateSegment3D(startAngle, swapAngle, radius, xCenter, yCenter);
+			this.paths.series[point.idx] = this._calculateSegment3D(startAngle, swapAngle, radius, xCenter, yCenter);
 
 			startAngle += swapAngle;
 		}
@@ -12858,9 +12915,16 @@ drawPieChart.prototype = {
 			y: (point1.y - point5.y) / 2 + point5.y
 		};
 
-		var angles1 = this._calculateAngles3DPerspective(center1.x, center1.y, radius11, radius12, radius3D1,
+		var numCache = this._getFirstRealNumCache(true);
+		if (!numCache) {
+			return;
+		}
+		this.empty3DSegment = numCache.pts.length === 1;
+		const points = getPiePointsInRange(numCache);
+		const sumData = this.cChartDrawer._getSumArray(numCache.pts, true);
+		var angles1 = this._calculateAngles3DPerspective(points, sumData, center1.x, center1.y, radius11, radius12, radius3D1,
 			center3D1);
-		var angles2 = this._calculateAngles3DPerspective(center2.x, center2.y, radius21, radius22, radius3D2,
+		var angles2 = this._calculateAngles3DPerspective(points, sumData, center2.x, center2.y, radius21, radius22, radius3D2,
 			center3D2);
 
 		if (!this.paths.series) {
@@ -12868,10 +12932,11 @@ drawPieChart.prototype = {
 		}
 
 		for (var i = 0; i < angles1.length; i++) {
+			const index = points[points.length - i - 1].idx;
 			var start = angles1[i].start;
 			var start1 = angles2[i].start;
 
-			if (i === angles1.length - 1) {
+			if (index === 0) {
 				var end = angles1[0].start + 2 * Math.PI;
 				angles1[i].swap = end - start;
 
@@ -12886,25 +12951,13 @@ drawPieChart.prototype = {
 				this.tempDrawOrder = Math.sign(point2.y - point6.y) < 0 ? true : null;
 			}
 
-			if (!this.paths.series[angles1.length - i - 1]) {
-				this.paths.series[angles1.length - i - 1] = [];
-			}
-
-			this.paths.series[angles1.length - i - 1].push(paths);
+			this.paths.series[index] = [paths];
 		}
 	},
 
-	_calculateAngles3DPerspective: function (xCenter, yCenter, radius1, radius2, radius3D1, center3D1) {
+	_calculateAngles3DPerspective: function (points, sumData, xCenter, yCenter, radius1, radius2, radius3D1, center3D1) {
 		var t = this;
 		var widthCanvas = this.chartProp.widthCanvas;
-
-		var numCache = this._getFirstRealNumCache(true);
-		if(!numCache) {
-			return;
-		}
-		this.empty3DSegment = numCache.pts.length === 1;
-
-		var sumData = this.cChartDrawer._getSumArray(numCache.pts, true);
 
 		var startAngle = Math.PI / 2;
 		var newStartAngle = startAngle;
@@ -12943,33 +12996,17 @@ drawPieChart.prototype = {
 		};
 
 		var angles = [];
-		for (var i = numCache.ptCount; i >= 0; i--) {
-			//calculate angle
-			var swapAngle;
-			if (i === numCache.ptCount) {
-				swapAngle = firstAngle;
-			} else {
-				var point = numCache.getPtByIndex(i);
-				var val = point ? point.val : 0;
-				var partOfSum = val / sumData;
-				swapAngle = Math.abs((parseFloat(partOfSum)) * (Math.PI * 2));
-			}
+		for (let i = points.length; i >= 0; --i) {
+			const isRotation = i === points.length;
+			const swapAngle = isRotation ? firstAngle : Math.abs(points[i].val / sumData * (Math.PI * 2));
 
 
 			var tempSwapAngle = 0, newSwapAngle = 0, tempStartAngle = startAngle;
 			while (true) {
-				if (i === numCache.length && swapAngle < 0) {
-					if (tempStartAngle - Math.PI / 2 > startAngle + swapAngle) {
-						tempSwapAngle = -Math.PI / 2;
-					} else {
-						tempSwapAngle = (startAngle + swapAngle) - tempStartAngle;
-					}
+				if (tempStartAngle + Math.PI / 2 < startAngle + swapAngle) {
+					tempSwapAngle = Math.PI / 2;
 				} else {
-					if (tempStartAngle + Math.PI / 2 < startAngle + swapAngle) {
-						tempSwapAngle = Math.PI / 2;
-					} else {
-						tempSwapAngle = (startAngle + swapAngle) - tempStartAngle;
-					}
+					tempSwapAngle = (startAngle + swapAngle) - tempStartAngle;
 				}
 
 
@@ -12979,11 +13016,11 @@ drawPieChart.prototype = {
 					{x: xCenter - p1.x, y: yCenter - p1.y}, {x: xCenter - p2.x, y: yCenter - p2.y});
 
 
-				if (i === numCache.ptCount && swapAngle < 0) {
+				if (isRotation && swapAngle < 0) {
 					if (tempStartAngle - Math.PI / 2 > startAngle + swapAngle) {
 						tempStartAngle -= Math.PI / 2;
 					} else {
-						if (i !== numCache.ptCount) {
+						if (!isRotation) {
 							angles.push(
 								{start: newStartAngle, swap: newSwapAngle, end: newStartAngle + newSwapAngle});
 						}
@@ -12994,7 +13031,7 @@ drawPieChart.prototype = {
 					if (tempStartAngle + Math.PI / 2 < startAngle + swapAngle) {
 						tempStartAngle += Math.PI / 2;
 					} else {
-						if (i !== numCache.ptCount) {
+						if (!isRotation) {
 							angles.push(
 								{start: newStartAngle, swap: newSwapAngle, end: newStartAngle + newSwapAngle});
 						}
@@ -13006,7 +13043,7 @@ drawPieChart.prototype = {
 			}
 
 			startAngle += swapAngle;
-			if (i === numCache.ptCount) {
+			if (isRotation) {
 				if (swapAngle < 0) {
 					newStartAngle -= newSwapAngle;
 				} else {
@@ -13418,7 +13455,11 @@ drawPieChart.prototype = {
 
 	_drawPie3D: function () {
 		var numCache = this._getFirstRealNumCache(true);
-		let alpha = Math.min(6, Math.max(1, Math.log2(numCache.ptCount + 1) * 0.7));
+		if (!numCache || !this.paths.series) {
+			return;
+		}
+		const ptCount = numCache.getPtCount();
+		let alpha = Math.min(6, Math.max(1, Math.log2(ptCount + 1) * 0.7));
 		var t = this;
 		var shade = "shade";
 		var shadeValue = 35000;
@@ -13447,14 +13488,16 @@ drawPieChart.prototype = {
 
 		};
 
-		var _firstPoint = numCache.getPtByIndex(0);
+		var getPoint = createPointLookup(numCache.pts);
+		var _firstPoint = getPoint(0);
 		var pen = _firstPoint ? _firstPoint.pen : null;
 		drawPath(this.paths.test, pen, null);
 
 		var sides = {down: 0, inside: 1, up: 2, front: 3};
+		const sectorIndexes = Object.keys(this.paths.series).map(Number);
 		var drawPaths = function (side) {
-			for (var i = 0, len = numCache.ptCount; i < len; i++) {
-				var point = numCache.getPtByIndex(i);
+			for (const i of sectorIndexes) {
+				var point = getPoint(i);
 				var brush = point ? point.brush : null;
 				var pen = point ? point.pen : null;
 				let realPenW = pen && pen.w;
@@ -17655,19 +17698,21 @@ CErrBarsDraw.prototype = {
 					return;
 				}
 
-				for (let errBarIdx = 0; errBarIdx < errBars.length; errBarIdx ++) {
-					const errBar = errBars[errBarIdx];
+				const deviationCalculators = {};
+				for (const errBar of errBars) {
+					isHorPos = t.cChartDrawer.getErrBarsPosition(errBar, oChart);
+					var axis = this.cChartDrawer.getAxisByPos(oChart.chart.axId, isHorPos);
+					// if categoryAxis in use, then we need other axis to calculate the position
+					var otherAxis = this.cChartDrawer.getAxisByPos(oChart.chart.axId, !isHorPos);
+					var isCatAx = axis.getObjectType() === AscDFH.historyitem_type_CatAx;
+					const calculateErrVal = this.createErrBarValueCalculator(
+						oChart.chart, serIndex, errBar, isCatAx, deviationCalculators);
+
 					for (var j = 0; j < this.points[i].length; j++) {
 						if (this.points[i][j]) {
 
-							isHorPos = t.cChartDrawer.getErrBarsPosition(errBar, oChart);
-							var axis = this.cChartDrawer.getAxisByPos(oChart.chart.axId, isHorPos);
-							// if categoryAxis in use, then we need other axis to calculate the position
-							var otherAxis = this.cChartDrawer.getAxisByPos(oChart.chart.axId, !isHorPos);
-							var isCatAx = axis.getObjectType() === AscDFH.historyitem_type_CatAx;
-
 							// calculate the magnitude of error in one direction 
-							var oErrVal = this.calculateErrVal(oChart.chart, serIndex, errBarIdx, j, isCatAx);
+							var oErrVal = calculateErrVal(j);
 							if (oErrVal !== null) {
 								var plusErrVal = oErrVal.plusErrVal;
 								var minusErrVal = oErrVal.minusErrVal;
@@ -17751,134 +17796,157 @@ CErrBarsDraw.prototype = {
 		return res;
 	},
 
-	calculateErrVal: function (oChart, ser, errBarIdx, val, isCatAx) {
-		var t = this;
-		var seria = oChart.series[ser];
-
-		var startVal = null;
-		var plusErrVal = null;
-		var minusErrVal = null;
-		const errBars = seria && Array.isArray(seria.errBars) && errBarIdx < seria.errBars.length ? seria.errBars[errBarIdx] : null;
-
-		if (seria && errBars) {
-			const isHorErrBar = errBars.errDir === AscFormat.st_errdirX;
-			var grouping = t.cChartDrawer.getChartGrouping(oChart);
-			var chartType = t.cChartDrawer._getChartType(oChart);
-			var pointVal = null;
-			if (chartType === c_oChartTypes.Scatter) {
-				pointVal = t.cChartDrawer.getValWithoutStacked(ser, val, oChart, isHorErrBar);
-				if (!pointVal && isHorErrBar) {
-					pointVal = val + 1;
-				}
-			} else {
-				pointVal = errBars.errValType === AscFormat.st_errvaltypePERCENTAGE ? (grouping === "stackedPer" ? t.cChartDrawer.getValWithPercent(ser, val, oChart) : t.cChartDrawer.getValWithoutStacked(ser, val, oChart)) : t.cChartDrawer.getValWithStacked(ser, val, oChart);
-			}
-
-			if (pointVal == null) {
-				return pointVal;
-			}
-
-			//TODO J
-			var calculateSerSum = function (_ser, _startVal, endVal) {
-				return t.cChartDrawer.getAutoSum(_ser, _ser, _startVal, endVal, function (_ser, _val) {
-					const numPoint = seria ? t.cChartDrawer.getPointByIndex(seria, _val, true) : null;
-					const currPointVal = numPoint ? numPoint.val : _val + 1;
-					var _pointVal = (isCatAx || isHorErrBar) ? currPointVal : t.cChartDrawer.getValWithStacked(_ser, _val, oChart);
-					return _pointVal != null ? _pointVal : 0;
-				});
-			};
-
-			var calculateStDev = function () {
-				var ny, mSumm, aSumm;
-				ny = pointsCount;
-
-				var startSer = ser;
-				var endSer = ser;
-				var startPoint = 0;
-				var endPoint = pointsCount - 1;
-				mSumm = calculateSerSum(startSer, startPoint, endPoint);
-				var m = mSumm / ny;
-
-				aSumm = t.cChartDrawer.getAutoSum(startSer, endSer, startPoint, endPoint, function (_ser, _val) {
-					const numPoint = seria ? t.cChartDrawer.getPointByIndex(seria, _val, true) : null;
-					const currPointVal = numPoint ? numPoint.val : _val + 1;
-					var _pointVal = (isCatAx || isHorErrBar) ? currPointVal : t.cChartDrawer.getValWithStacked(_ser, _val, oChart);
-					if (_pointVal == null) {
-						return 0;
-					}
-					var av = _pointVal - m;
-					return av * av;
-				});
-
-				return Math.sqrt(aSumm / (ny - 1));
-			};
-
-			var pointsCount = seria.getValuesCount();
-			if (!pointsCount) {
-				if (t.cChartDrawer.getErrBarsPosition(errBars, oChart)) {
-					if (seria.xVal) {
-						pointsCount = seria.xVal.getValuesCount ?  seria.xVal.getValuesCount() : (seria.xVal.getValues ? seria.xVal.getValues().length : 0);
-					} else if (seria.yVal) {
-						pointsCount = seria.yVal.getValuesCount ? seria.yVal.getValuesCount(): (seria.yVal.getValues ? seria.yVal.getValues().length : 0);
-					}
-				} else {
-					if (seria.yVal) {
-						pointsCount = seria.yVal.getValuesCount ? seria.yVal.getValuesCount(): (seria.yVal.getValues ? seria.yVal.getValues().length : 0);
-					} else if (seria.xVal) {
-						pointsCount = seria.xVal.getValuesCount ?  seria.xVal.getValuesCount() : (seria.xVal.getValues ? seria.xVal.getValues().length : 0);
-					}
-				}
-			}
-			switch (errBars.errValType) {
-				case AscFormat.st_errvaltypeCUST: {
-					//TODO numRef ?
-					var numLit = errBars.plus && (errBars.plus.numLit || (errBars.plus.numRef && errBars.plus.numRef.numCache));
-					if (errBars.plus && numLit) {
-						plusErrVal = numLit.getPtByIndex(numLit.ptCount === 1 ? 0 : val);
-						if (plusErrVal) {
-							plusErrVal = plusErrVal.val;
-						}
-					}
-					numLit = errBars.minus && (errBars.minus.numLit || (errBars.minus.numRef && errBars.minus.numRef.numCache));
-					if (errBars.minus && numLit) {
-						minusErrVal = numLit.getPtByIndex(numLit.ptCount === 1 ? 0 : val);
-						if (minusErrVal) {
-							minusErrVal = minusErrVal.val;
-						}
-					}
-					break;
-				}
-				case AscFormat.st_errvaltypeFIXEDVAL: {
-					plusErrVal = errBars.val;
-					break;
-				}
-				case AscFormat.st_errvaltypePERCENTAGE: {
-					plusErrVal = pointVal * errBars.val / 100;
-					// this number is used to calculate an axis, in this case the magnitude of error is calculated from the inital value
-					// but the inital value is - stacked value
-					pointVal = t.cChartDrawer.getValWithStacked(ser, val, oChart);
-					break;
-				}
-				case AscFormat.st_errvaltypeSTDDEV: {
-					//calculate Standard Deviation +  change start val
-					plusErrVal = calculateStDev();
-					startVal = (calculateSerSum(ser, 0, pointsCount - 1)) / pointsCount;
-					break;
-				}
-				case AscFormat.st_errvaltypeSTDERR: {
-					//official excel information. formula for calculating the error
-					//here the gormula is STDEV(currentSerData)/SQRT(COUNT(currentSerData))
-					plusErrVal = calculateStDev() / Math.sqrt(pointsCount);
-					break;
-				}
-			}
+	createErrBarValueCalculator: function (oChart, ser, errBar, isCatAx, deviationCalculators = {}) {
+		const type = errBar.errValType;
+		if (type !== AscFormat.st_errvaltypeSTDDEV && type !== AscFormat.st_errvaltypeSTDERR) {
+			const findPoint = this.createSeriesPointLookup();
+			const customValues = type === AscFormat.st_errvaltypeCUST ? {
+				plus: this.createCustomErrorValueLookup(errBar.plus),
+				minus: this.createCustomErrorValueLookup(errBar.minus)
+			} : null;
+			return val => this.calculateErrVal(oChart, ser, errBar, val, findPoint, customValues);
 		}
 
-		if (null == minusErrVal) {
+		const isHorErrBar = errBar.errDir === AscFormat.st_errdirX;
+		const direction = isHorErrBar ? "x" : (isCatAx ? "category" : "y");
+		if (!deviationCalculators[direction]) {
+			deviationCalculators[direction] = this.createDeviationCalculator(oChart, ser, isHorErrBar, isCatAx);
+		}
+		const calculateDeviation = deviationCalculators[direction];
+		return val => calculateDeviation(val, type);
+	},
+
+	createCustomErrorValueLookup: function (source) {
+		const cache = source && (source.numLit || (source.numRef && source.numRef.numCache));
+		if (!cache) {
+			return () => null;
+		}
+		if (cache.ptCount === 1) {
+			const point = cache.getPtByIndex(0);
+			return () => point ? point.val : null;
+		}
+		const findPoint = createPointLookup(cache.pts);
+		return index => {
+			const point = findPoint(index);
+			return point ? point.val : null;
+		};
+	},
+
+	createSeriesPointLookup: function () {
+		const pointLookups = new Map();
+		return function (series, index, bXVal) {
+			const source = series.val || (bXVal ? series.xVal : series.yVal);
+			if (!pointLookups.has(source)) {
+				const cache = source && ((source.numRef && source.numRef.numCache) || source.numLit);
+				pointLookups.set(source, cache ? createPointLookup(cache.pts) : () => null);
+			}
+			return pointLookups.get(source)(index);
+		};
+	},
+
+	createDeviationCalculator: function (oChart, ser, isHorErrBar, isCatAx) {
+		const drawer = this.cChartDrawer;
+		const series = oChart.series[ser];
+		const isScatter = drawer._getChartType(oChart) === c_oChartTypes.Scatter;
+		const useXValues = isCatAx || isHorErrBar;
+		const count = drawer.getSeriesPointRange(series, useXValues);
+		const xCache = useXValues && drawer.getNumCache(series.val || series.xVal);
+		const findXPoint = xCache ? createPointLookup(xCache.pts) : () => null;
+		const findYPoint = this.createSeriesPointLookup();
+		const getStackedValue = index => drawer.getValWithStacked(ser, index, oChart, findYPoint);
+		const getSample = useXValues ? index => {
+			const point = findXPoint(index);
+			return point ? point.val : index + 1;
+		} : getStackedValue;
+
+		let mean, deviation;
+		return function (index, type) {
+			let pointValue;
+			if (isScatter) {
+				const point = isHorErrBar ? findXPoint(index) : findYPoint(series, index);
+				pointValue = point ? point.val : null;
+				if (!pointValue && isHorErrBar) {
+					pointValue = index + 1;
+				}
+			} else {
+				pointValue = getStackedValue(index);
+			}
+			if (pointValue == null || count < 2) {
+				return null;
+			}
+
+			if (deviation === undefined) {
+				let sum = 0;
+				for (let i = 0; i < count; i++) {
+					const value = getSample(i);
+					sum += value != null ? value : 0;
+				}
+				mean = sum / count;
+				let squaredDifferences = 0;
+				for (let i = 0; i < count; i++) {
+					const value = getSample(i);
+					if (value != null) {
+						const difference = value - mean;
+						squaredDifferences += difference * difference;
+					}
+				}
+				deviation = Math.sqrt(squaredDifferences / (count - 1));
+			}
+
+			const isDeviation = type === AscFormat.st_errvaltypeSTDDEV;
+			const magnitude = isDeviation ? deviation : deviation / Math.sqrt(count);
+			return {startVal: isDeviation ? mean : null, plusErrVal: magnitude, minusErrVal: magnitude, val: pointValue};
+		};
+	},
+
+	calculateErrVal: function (oChart, ser, errBars, val, findPoint, customValues) {
+		var t = this;
+		var grouping = t.cChartDrawer.getChartGrouping(oChart);
+		var chartType = t.cChartDrawer._getChartType(oChart);
+		var pointVal;
+		if (chartType === c_oChartTypes.Scatter) {
+			const isHorErrBar = errBars.errDir === AscFormat.st_errdirX;
+			pointVal = t.cChartDrawer.getValWithoutStacked(ser, val, oChart, isHorErrBar, findPoint);
+			if (!pointVal && isHorErrBar) {
+				pointVal = val + 1;
+			}
+		} else {
+			pointVal = errBars.errValType === AscFormat.st_errvaltypePERCENTAGE
+				? (grouping === "stackedPer" ? t.cChartDrawer.getValWithPercent(ser, val, oChart, findPoint)
+					: t.cChartDrawer.getValWithoutStacked(ser, val, oChart, false, findPoint))
+				: t.cChartDrawer.getValWithStacked(ser, val, oChart, findPoint);
+		}
+		if (pointVal == null) {
+			return null;
+		}
+
+		var plusErrVal = null;
+		var minusErrVal = null;
+		switch (errBars.errValType) {
+			case AscFormat.st_errvaltypeCUST: {
+				plusErrVal = customValues.plus(val);
+				minusErrVal = customValues.minus(val);
+				break;
+			}
+			case AscFormat.st_errvaltypeFIXEDVAL: {
+				plusErrVal = errBars.val;
+				break;
+			}
+			case AscFormat.st_errvaltypePERCENTAGE: {
+				plusErrVal = pointVal * errBars.val / 100;
+				// this number is used to calculate an axis, in this case the magnitude of error is calculated from the inital value
+				// but the inital value is - stacked value
+				pointVal = t.cChartDrawer.getValWithStacked(ser, val, oChart, findPoint);
+				break;
+			}
+		}
+		if (minusErrVal == null) {
 			minusErrVal = plusErrVal;
 		}
 
-		return plusErrVal !== null ? {startVal: startVal, plusErrVal: Math.abs(plusErrVal), minusErrVal: Math.abs(minusErrVal), val: pointVal} : null;
+		return plusErrVal !== null
+			? {startVal: null, plusErrVal: Math.abs(plusErrVal), minusErrVal: Math.abs(minusErrVal), val: pointVal}
+			: null;
 	}
 };
 
@@ -20949,6 +21017,7 @@ CErrBarsDraw.prototype = {
 	//----------------------------------------------------------export----------------------------------------------------
 	window['AscFormat'] = window['AscFormat'] || {};
 	window['AscFormat'].CChartsDrawer = CChartsDrawer;
+	window['AscFormat'].createPointLookup = createPointLookup;
 	window['AscFormat'].CTrendline = CTrendline;
 	window['AscFormat'].CLineBuilder = CLineBuilder;
 	window['AscFormat'].CColorObj = CColorObj;

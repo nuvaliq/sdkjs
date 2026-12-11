@@ -344,7 +344,7 @@ ThemeColor.prototype =
 		if(null != this.theme && null != theme)
 		{
 			var oUniColor = theme.themeElements.clrScheme.colors[map_themeExcel_to_themePresentation[this.theme]];
-			if(null != oUniColor)
+			if(null != oUniColor && null != oUniColor.color)
 			{
 				var rgba = oUniColor.color.RGBA;
 				if(null != rgba)
