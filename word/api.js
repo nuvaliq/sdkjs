@@ -1835,6 +1835,11 @@ background-repeat: no-repeat;\
 				AscCommon.CollaborativeEditing.Remove_NeedLock(Id);
 			}
 		};
+		this.CoAuthoringApi.onReconnectHistory = function(entered)
+		{
+			if (this === t.CoAuthoringApi)
+				t._rememberReconnectHistory(entered);
+		};
 		this.CoAuthoringApi.onSaveChanges            = function(e, userId, bFirstLoad)
 		{
 			var bUseColor;
@@ -1849,6 +1854,7 @@ background-repeat: no-repeat;\
 
 			var oCommonColor = AscCommon.getUserColorById(userId, null, false, false);
 			var oColor       = false === bUseColor ? null : oCommonColor;
+			t._applyReconnectHistory(e, userId, bFirstLoad);
 			t._coAuthoringSetChange(e, oColor);
 			// т.е. если bSendEvent не задан, то посылаем  сообщение + когда загрузился документ
 			if (t._canSyncCollaborativeChanges(bFirstLoad))
@@ -1900,9 +1906,43 @@ background-repeat: no-repeat;\
 		};
 	asc_docs_api.prototype.endCollaborationEditing = function()
 		{
+		this._reconnectHistory = null;
 		AscCommon.CollaborativeEditing.End_CollaborationEditing();
 		this.asc_setDrawCollaborationMarks(false);
 		};
+	asc_docs_api.prototype._rememberReconnectHistory = function(entered)
+	{
+		this._reconnectHistory = null;
+		if (true !== entered || this.isViewMode || false === this.canSave || !this.isDocumentLoadComplete || this.asc_isCrypto() || (this.isPdfEditor && this.isPdfEditor()))
+			return;
+		if (window["AscDesktopEditor"] || (this.DocInfo && this.DocInfo.get_OfflineApp && this.DocInfo.get_OfflineApp()) || !AscCommon.CollaborativeEditing || true !== AscCommon.CollaborativeEditing.Is_Fast())
+			return;
+		var history = AscCommon.History;
+		if (!history || null === history.SavedIndex || !history.Points || !history.Points[history.SavedIndex])
+			return;
+		this._reconnectHistory = {
+			owner: this.CoAuthoringApi,
+			history: history,
+			savedIndex: history.SavedIndex,
+			point: history.Points[history.SavedIndex],
+			generation: this.documentLoadGeneration || 0
+		};
+	};
+	asc_docs_api.prototype._applyReconnectHistory = function(changes, userId, firstLoad)
+	{
+		var pending = this._reconnectHistory;
+		if (!pending || firstLoad || !changes || 0 === changes.length || (this.User && this.User.asc_getId && userId === this.User.asc_getId()))
+			return;
+		this._reconnectHistory = null;
+		var doc = this.WordControl && this.WordControl.m_oLogicDocument;
+		var isFast = AscCommon.CollaborativeEditing && (true === AscCommon.CollaborativeEditing.Is_Fast() || !!(doc && doc.IsViewModeInReview && true === doc.IsViewModeInReview() && doc.IsFastCollaborationBeforeViewModeInReview && true === doc.IsFastCollaborationBeforeViewModeInReview()));
+		var history = pending.history;
+		if (!isFast || !history || history !== AscCommon.History || pending.owner !== this.CoAuthoringApi || pending.generation !== (this.documentLoadGeneration || 0) || true === history.ForceSave)
+			return;
+		if (null === history.SavedIndex || history.SavedIndex !== pending.savedIndex || history.Index < history.SavedIndex || !pending.point || !history.Points || history.Points[history.SavedIndex] !== pending.point)
+			return;
+		history.RemovePointsByDeleteIndex();
+	};
 
 	//----------------------------------------------------------------------------------------------------------------------
 	// SpellCheck_CallBack
@@ -10248,6 +10288,7 @@ background-repeat: no-repeat;\
 		var closeBody = function()
 		{
 			this._closeDocumentLoad(keepServerWaitAction);
+			this._reconnectHistory = null;
 			AscCommon.History.Clear();
 			g_oIdCounter.Clear();
 			g_oTableId.Clear();
@@ -13207,32 +13248,100 @@ background-repeat: no-repeat;\
 
 	asc_docs_api.prototype.getDrawingDocument = function () {
 		const oLogicDocument = this.private_GetLogicDocument();
-		return oLogicDocument.GetDrawingDocument();
+		return oLogicDocument ? oLogicDocument.GetDrawingDocument() : null;
 	}
 	asc_docs_api.prototype.getLogicDocument = asc_docs_api.prototype.private_GetLogicDocument;
-	asc_docs_api.prototype.asc_createSmartArt = function (nSmartArtType, oPlaceholder)
-	{
+	asc_docs_api.prototype.asc_createSmartArt = function (nSmartArtType, oPlaceholder) {
 		const oThis = this;
-		AscCommon.g_oBinarySmartArts.checkLoadDrawing().then(function()
-		{
-			return AscCommon.g_oBinarySmartArts.checkLoadData(nSmartArtType);
-		}).then(function()
-		{
-			if (false === oThis.WordControl.m_oLogicDocument.Document_Is_SelectionLocked(changestype_Paragraph_Content))
-			{
-				oThis.WordControl.m_oLogicDocument.StartAction(AscDFH.historydescription_Document_AddSmartArt);
+		function clonePos(arrPos) {
+			if (!Array.isArray(arrPos) || arrPos.length === 0) return null;
+			const arrOut = [];
+			for (let i = 0; i < arrPos.length; i++) {
+				const oNode = arrPos[i];
+				if (!oNode) return null;
+				arrOut.push({Class: oNode.Class, Position: oNode.Position, Type: oNode.Type, Type2: oNode.Type2});
+			}
+			return arrOut;
+		}
+		function isSamePos(arrA, arrB) {
+			if (!arrA || !arrB || arrA.length === 0 || arrA.length !== arrB.length) return false;
+			for (let i = 0; i < arrA.length; i++) {
+				if (arrA[i].Class !== arrB[i].Class || arrA[i].Position !== arrB[i].Position ||
+					arrA[i].Type !== arrB[i].Type || arrA[i].Type2 !== arrB[i].Type2) return false;
+			}
+			return true;
+		}
+		function captureTarget() {
+			const oDoc = oThis.private_GetLogicDocument();
+			if (!oDoc || !Array.isArray(oDoc.Content) || oDoc.Content.length === 0) return null;
+			const bCanAct = typeof oDoc.CanPerformAction === 'function'
+				? oDoc.CanPerformAction(false, AscCommon.changestype_Paragraph_Content, undefined, false)
+				: (typeof oDoc.CanEdit === 'function' && oDoc.CanEdit());
+			if (!bCanAct || (typeof oDoc.IsActionStarted === 'function' && oDoc.IsActionStarted()) || oThis.asyncMethodCallback) return null;
+			let oSelInfo;
+			try { oSelInfo = typeof oDoc.getSelectionInfo === 'function' ? oDoc.getSelectionInfo() : null; } catch (e) { return null; }
+			if (!oSelInfo || typeof oSelInfo.docPosType !== 'number') return null;
+
+			const oTypes = typeof AscCommonWord !== 'undefined' ? AscCommonWord : null;
+			let oContainer = oDoc;
+			if (oTypes && oSelInfo.docPosType === oTypes.docpostype_HdrFtr) {
+				const oHdr = oDoc.HdrFtr && oDoc.HdrFtr.Get_CurHdrFtr ? oDoc.HdrFtr.Get_CurHdrFtr() : null;
+				oContainer = oHdr && oHdr.Get_DocumentContent ? oHdr.Get_DocumentContent() : null;
+			} else if (oTypes && oSelInfo.docPosType === oTypes.docpostype_Footnotes) {
+				oContainer = oDoc.Footnotes && oDoc.Footnotes.GetCurFootnote ? oDoc.Footnotes.GetCurFootnote() : null;
+			} else if (oTypes && oSelInfo.docPosType === oTypes.docpostype_Endnotes) {
+				oContainer = oDoc.Endnotes && oDoc.Endnotes.GetCurEndnote ? oDoc.Endnotes.GetCurEndnote() : null;
+			}
+			if (!oContainer) return null;
+
+			const bSel = oSelInfo.isSelection === true;
+			const curPos = bSel ? null : clonePos(oSelInfo.curPos);
+			const selStart = bSel ? clonePos(oSelInfo.selectionStart) : null;
+			const selEnd = bSel ? clonePos(oSelInfo.selectionEnd) : null;
+			if (bSel ? (!selStart || !selEnd) : !curPos) return null;
+
+			const oDr = oDoc.DrawingObjects;
+			return {
+				doc: oDoc, docPosType: oSelInfo.docPosType, container: oContainer,
+				containerDocPosType: typeof oContainer.GetDocPosType === 'function' ? oContainer.GetDocPosType() : undefined,
+				isSelection: bSel, curPos: curPos, selectionStart: selStart, selectionEnd: selEnd,
+				selectedObjects: oDr && Array.isArray(oDr.selectedObjects) ? oDr.selectedObjects.slice() : [],
+				majorParaDrawing: oDr && typeof oDr.getMajorParaDrawing === 'function' ? oDr.getMajorParaDrawing() : null,
+				targetDocContent: oDr && typeof oDr.getTargetDocContent === 'function' ? oDr.getTargetDocContent() : null
+			};
+		}
+
+		const oInitial = captureTarget();
+		this._loadSmartArtForInsert(nSmartArtType, {
+			placeholder: oPlaceholder,
+			isTargetValid: function () {
+				const oCur = oInitial && captureTarget();
+				if (!oCur || oCur.doc !== oInitial.doc || oCur.docPosType !== oInitial.docPosType ||
+					oCur.container !== oInitial.container || oCur.containerDocPosType !== oInitial.containerDocPosType ||
+					oCur.isSelection !== oInitial.isSelection || oCur.majorParaDrawing !== oInitial.majorParaDrawing ||
+					oCur.targetDocContent !== oInitial.targetDocContent || oCur.selectedObjects.length !== oInitial.selectedObjects.length) return false;
+				for (let i = 0; i < oCur.selectedObjects.length; i++) {
+					if (oCur.selectedObjects[i] !== oInitial.selectedObjects[i]) return false;
+				}
+				return oCur.isSelection
+					? (isSamePos(oCur.selectionStart, oInitial.selectionStart) && isSamePos(oCur.selectionEnd, oInitial.selectionEnd))
+					: isSamePos(oCur.curPos, oInitial.curPos);
+			},
+			applyInsert: function () {
+				const oDoc = oThis.private_GetLogicDocument();
+				if (!oDoc || false !== oDoc.Document_Is_SelectionLocked(AscCommon.changestype_Paragraph_Content)) return;
+				oDoc.StartAction(AscDFH.historydescription_Document_AddSmartArt);
 				oThis.asc_SetSilentMode(true);
 				AscFonts.IsCheckSymbols = true;
 				const oSmartArt = new AscFormat.SmartArt();
 				oSmartArt.fillByPreset(nSmartArtType);
 				oSmartArt.fitToPageSize();
-				oThis.WordControl.m_oLogicDocument.AddInlineImage(null, null, null, oSmartArt);
+				oDoc.AddInlineImage(null, null, null, oSmartArt);
 				oSmartArt.generateDrawingPart();
 				AscFonts.IsCheckSymbols = false;
-
 				AscFonts.FontPickerByCharacter.checkText("", oThis, function() {
 					oThis.asc_SetSilentMode(false, true);
-					oThis.WordControl.m_oLogicDocument.FinalizeAction();
+					oDoc.FinalizeAction();
 				}, false, false, false);
 			}
 		});

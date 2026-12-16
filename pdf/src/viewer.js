@@ -1720,7 +1720,39 @@
 			this.statistics.process = false;
 		};
 
-		this.checkLoadCMap = function()
+		this._failCMapOpen = function(xhr, sessionId, file)
+		{
+			if (xhr !== this._cmapXhr || sessionId !== this.openSessionId || file !== this.file)
+				return;
+			var api = this.Api;
+			var generation = api ? api.documentLoadGeneration : undefined;
+			var openId = this._moduleOpenId;
+			var viewer = this;
+			this._cmapXhr = null;
+			xhr.onload = null;
+			xhr.onerror = null;
+			this.isCMapLoading = false;
+			try
+			{
+				this.cancelPendingLoad(false);
+			}
+			catch (err)
+			{
+				if (this.file === file)
+					this.file = null;
+			}
+			var failedSessionId = this.openSessionId;
+			var isCurrent = function() {
+				return viewer.file === null && failedSessionId === viewer.openSessionId &&
+					openId === viewer._moduleOpenId && !viewer.isDocumentContentReady &&
+					api && api.DocumentRenderer === viewer &&
+					api.documentLoadGeneration === generation;
+			};
+			if (isCurrent())
+				this._scheduleModuleOpenError(Asc.c_oAscError.ID.ConvertationOpenError, isCurrent);
+		};
+
+		this.checkLoadCMap = function(forOpen)
 		{
 			if (false === this.isCMapLoading)
 			{
@@ -1740,40 +1772,44 @@
 			}
 
 			var xhr = new XMLHttpRequest();
+			if (forOpen === true)
+				this._cmapXhr = xhr;
 			let urlCmap = "../../../../sdkjs/pdf/src/engine/cmap.bin";
 			if (this.Api.isSeparateModule === true)
 				urlCmap = window["AscViewer"]["baseEngineUrl"] + "cmap.bin";
-
-			xhr.open('GET', urlCmap, true);
-			xhr.responseType = 'arraybuffer';
-
-			if (xhr.overrideMimeType)
-				xhr.overrideMimeType('text/plain; charset=x-user-defined');
-			else
-				xhr.setRequestHeader('Accept-Charset', 'x-user-defined');
 
 			var _t = this;
 			let sessionId = this.openSessionId;
 			let file = this.file;
 			xhr.onload = function()
 			{
-				if (sessionId !== _t.openSessionId || file !== _t.file)
+				if (sessionId !== _t.openSessionId || file !== _t.file || (forOpen === true && xhr !== _t._cmapXhr))
 					return;
 				if (this.status === 200 || location.href.indexOf("file:") == 0)
 				{
+					if (forOpen === true)
+						_t._cmapXhr = null;
 					_t.isCMapLoading = false;
 					file.setCMap(new Uint8Array(this.response));
 					_t.onDocumentReady();
 				}
+				else if (forOpen === true)
+					_t._failCMapOpen(xhr, sessionId, file);
 			};
 			xhr.onerror = function()
 			{
-				if (sessionId !== _t.openSessionId || file !== _t.file)
+				if (sessionId !== _t.openSessionId || file !== _t.file || (forOpen === true && xhr !== _t._cmapXhr))
 					return;
 				_t.cmap_load_index++;
 				if (_t.cmap_load_index < _t.cmap_load_max)
 				{
-					_t.checkLoadCMap();
+					_t.checkLoadCMap(forOpen);
+					return;
+				}
+
+				if (forOpen === true)
+				{
+					_t._failCMapOpen(xhr, sessionId, file);
 					return;
 				}
 
@@ -1782,7 +1818,23 @@
 				_t.onDocumentReady();
 			};
 
-			xhr.send(null);
+			try
+			{
+				xhr.open('GET', urlCmap, true);
+				xhr.responseType = 'arraybuffer';
+				if (xhr.overrideMimeType)
+					xhr.overrideMimeType('text/plain; charset=x-user-defined');
+				else
+					xhr.setRequestHeader('Accept-Charset', 'x-user-defined');
+				xhr.send(null);
+			}
+			catch (err)
+			{
+				if (forOpen === true)
+					_t._failCMapOpen(xhr, sessionId, file);
+				else
+					throw err;
+			}
 		};
 
 		this.checkReady = function(expectedSessionId = this.openSessionId) {
@@ -1961,7 +2013,13 @@
 			g_fontApplication.GetFontInfo = g_fontApplication.GetFontInfoWithEmbed;
 			g_fontApplication.LoadFont = g_fontApplication.LoadFontWithEmbed;
 
-			this.checkLoadCMap();
+			var reportCMapOpenFailure = !window["AscDesktopEditor"] && !window["NATIVE_EDITOR_ENJINE"] &&
+				!!this.Api && this.Api.isSeparateModule !== true &&
+				!!this.Api._finishPdfEngineLoadFailure &&
+				(location.protocol === "http:" || location.protocol === "https:");
+			this.checkLoadCMap(reportCMapOpenFailure);
+			if (!this.file)
+				return;
 
 			if (this.file && !this.file.isNeedPassword() && !this.file.isValid())
 			{
@@ -2028,14 +2086,31 @@
 			this._filePassword = undefined;
 			if (this.cancelPendingModuleOpen)
 				this.cancelPendingModuleOpen();
+			var cmapXhr = this._cmapXhr;
+			this._cmapXhr = null;
+			if (cmapXhr)
+			{
+				cmapXhr.onload = null;
+				cmapXhr.onerror = null;
+				try
+				{
+					cmapXhr.abort();
+				}
+				catch (err)
+				{
+					// Ignore abort errors during cleanup.
+				}
+			}
 			this.isCMapLoading = false;
 			this.IsOpenFormsInProgress = false;
 			if (!keepFile && this.file)
 			{
 				if (this.file.isValid && this.file.isValid())
 				{
+					var closingFile = this.file;
 					this.close();
-					this.file = null;
+					if (this.file === closingFile)
+						this.file = null;
 				}
 				else
 				{

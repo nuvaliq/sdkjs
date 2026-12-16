@@ -34,7 +34,8 @@
  */
 QUnit.config.autostart = false;
 $(function() {
-
+	const drawWorksheet = AscCommonExcel.WorksheetView.prototype.draw;
+	const prepareDrawingObjects = AscCommonExcel.WorksheetView.prototype._prepareDrawingObjects;
 
 	Asc.spreadsheet_api.prototype._init = function() {
 		this._loadModules();
@@ -43,9 +44,6 @@ $(function() {
 	};
 	Asc.spreadsheet_api.prototype.onEndLoadFile = function(fonts, callback) {
 		openDocument();
-	};
-	Asc.spreadsheet_api.prototype._onEndLoadSdk = function () {
-		AscCommon.baseEditorsApi.prototype._onEndLoadSdk.call(this);
 	};
 	Asc.spreadsheet_api.prototype.initGlobalObjects = function(wbModel) {
 		AscCommonExcel.g_oUndoRedoCell = new AscCommonExcel.UndoRedoCell(wbModel);
@@ -108,7 +106,6 @@ $(function() {
 	};
 
 	Asc.spreadsheet_api.prototype.fAfterLoad = function(fonts, callback) {
-		api.initCollaborativeEditing({});
 		api.wb = new AscCommonExcel.WorkbookView(api.wbModel, api.controller, api.handlers, api.HtmlElement,
 			api.topLineEditorElement, api, api.collaborativeEditing, api.fontRenderingMode);
 		wb = api.wbModel;
@@ -132,10 +129,21 @@ $(function() {
 		AscCommon.g_oTableId.init();
 		api._onEndLoadSdk();
 		api.isOpenOOXInBrowser = false;
+		api.initCollaborativeEditing({});
 		api.OpenDocumentFromBin(null, binaryData);
 	}
 
 	api.HtmlElement = document.createElement("div");
+	api.HtmlElement.style.width = "1266px";
+	api.HtmlElement.style.height = "452px";
+	api.HtmlElement.innerHTML = `
+		<div id="ws-canvas-outer">
+			<canvas id="ws-canvas"></canvas>
+			<canvas id="ws-canvas-overlay"></canvas>
+			<canvas id="ws-canvas-graphic"></canvas>
+			<canvas id="ws-canvas-graphic-overlay"></canvas>
+			<div id="id_target_cursor"></div>
+		</div>`;
 	var curElem = document.getElementById("editor_sdk");
 	curElem.appendChild(api.HtmlElement);
 	window["Asc"]["editor"] = api;
@@ -1391,6 +1399,108 @@ $(function() {
 		});
 	}
 
+	function testPageBreakPreviewGeometry() {
+		QUnit.test("Cold page breaks keep group panels and frozen rows aligned", function (assert) {
+			const sheetIndex = wb.getWorksheetCount();
+			wb.createWorksheet(sheetIndex, "Grouped page breaks");
+			const sheet = wb.getWorksheet(sheetIndex);
+			sheet.setOutlineCol(1, 2, 5);
+			sheet.getRange2("C1").setValue("Frozen header");
+			sheet.getRange2("D65").setValue("Body");
+			const view = api.wb.getWorksheet(sheetIndex);
+			prepareDrawingObjects.call(view);
+			view._updateFreezePane(2, 5, true);
+			sheet.setSheetViewType(AscCommonExcel.ESheetViewType.pageBreakPreview);
+			const screenTop = view.cellsTop;
+			assert.ok(view.groupHeight > 0, "The column group has a panel above the grid");
+			const drawHeaders = view._drawRowHeaders;
+			let pageBreaksReady;
+			view._drawRowHeaders = function (...args) {
+				if (pageBreaksReady === undefined) {
+					pageBreaksReady = !!this.pagesModeData;
+				}
+				return drawHeaders.apply(this, args);
+			};
+			try {
+				drawWorksheet.call(view);
+			} finally {
+				delete view._drawRowHeaders;
+			}
+			assert.true(pageBreaksReady, "The first row headers use geometry after page calculation");
+			assert.strictEqual(view._getRowTop(0), screenTop, "First row matches the screen grid");
+			assert.strictEqual(view._getRowTop(5) - screenTop, 5 * view._getRowHeight(0), "Frozen height is preserved");
+		});
+
+		QUnit.test("Printing page breaks preserves worksheet state and shading", function (assert) {
+			const index = wb.getWorksheetCount();
+			const sheet = wb.createWorksheet(index, "Grouped print job");
+			sheet.setOutlineCol(1, 2, 5);
+			sheet.getRange2("A1").setValue("Inside print area");
+			sheet.getRange2("C1").setValue("Outside print area");
+			sheet.getRange2("C1").setFillColor(new AscCommonExcel.RgbColor(0x33CC55));
+			const options = sheet.PagePrintOptions;
+			options.asc_setHeadings(true);
+			options.pageSetup.printArea = {ref: "$A$1:$A$5"};
+			options.pageSetup.fitToWidth = 1;
+			options.pageSetup.fitToHeight = 1;
+			sheet.setFitToPage(true);
+			const view = api.wb.getWorksheet(index);
+			prepareDrawingObjects.call(view);
+			sheet.setSheetViewType(AscCommonExcel.ESheetViewType.pageBreakPreview);
+			const adjust = new Asc.asc_CAdjustPrint();
+			adjust.asc_setActiveSheetsArray([index]);
+			adjust.asc_setIgnorePrintArea(true);
+			const pages = api.wb.calcPagesPrint(adjust);
+			assert.ok(pages.arrPages[0].pageRange.contains(2, 0), "The PDF includes the cell outside the print area");
+			assert.notOk(view.pagesModeData, "The page break display is cold before printing");
+			options.pageSetup.scale = 75;
+
+			const fills = [];
+			const drawFill = AscCommonExcel.drawFillCell;
+			AscCommonExcel.drawFillCell = function (ctx, graphics, fill, rect) {
+				const color = fill.getSolidFill();
+				if (ctx instanceof AscCommonExcel.CPdfPrinter && color) {
+					fills.push([color.getR(), color.getG(), color.getB()]);
+				}
+				return drawFill(ctx, graphics, fill, rect);
+			};
+			const geometry = () => [view.ignoreGroupSize, view.cellsLeft, view.cellsTop, view.visibleRange.getName()];
+			const history = () => [AscCommon.History.Index, AscCommon.History.Points.length];
+			try {
+				const coldGeometry = geometry();
+				const coldCache = view.pagesModeData;
+				const coldHistory = history();
+				const scale = options.pageSetup.scale;
+				pages.arrPages[0].pageGridLines = false;
+				api.wb.printSheets(pages);
+				assert.ok(fills.some(rgb => rgb.join() === "51,204,85"), "No grid and no cache preserve the cell fill");
+				fills.length = 0;
+				pages.arrPages[0].pageGridLines = true;
+				api.wb.printSheets(pages);
+				assert.notOk(fills.some(rgb => rgb.join() === "51,204,85"), "Printed grid shades the cell outside the print area");
+				assert.deepEqual(geometry(), coldGeometry, "Printing leaves the grouped worksheet geometry intact");
+				assert.strictEqual(view.pagesModeData, coldCache, "Printed page breaks stay out of the screen cache");
+				assert.strictEqual(options.pageSetup.scale, scale, "Printing preserves the saved scale");
+				assert.deepEqual(history(), coldHistory, "Printing adds no undo records");
+
+				drawWorksheet.call(view);
+				const screen = view.drawingCtx.canvas.toDataURL();
+				const warmGeometry = geometry();
+				const warmCache = view.pagesModeData;
+				assert.ok(warmCache && warmCache.printPages.length, "The grouped sheet is warmed before the next print");
+				fills.length = 0;
+				pages.arrPages[0].pageGridLines = false;
+				api.wb.printSheets(pages);
+				assert.notOk(fills.some(rgb => rgb.join() === "51,204,85"), "Cached page breaks shade cells even without printed grid lines");
+				assert.strictEqual(view.drawingCtx.canvas.toDataURL(), screen, "Printing page breaks leaves the screen canvas intact");
+				assert.deepEqual(geometry(), warmGeometry, "The warmed inactive worksheet retains its geometry");
+				assert.strictEqual(view.pagesModeData, warmCache, "The warmed worksheet retains its page breaks");
+			} finally {
+				AscCommonExcel.drawFillCell = drawFill;
+			}
+		});
+	}
+
 	QUnit.module("Print");
 
 	function startTests() {
@@ -1399,6 +1509,7 @@ $(function() {
 		testPageBreaksSimple();
 		testPageBreaksAndTitles();
 		testPageBreaksManipulation();
+		testPageBreakPreviewGeometry();
 	}
 
 

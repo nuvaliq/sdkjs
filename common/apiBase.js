@@ -139,6 +139,7 @@
 
 		// Chart
 		this.chartPreviewManager   = null;
+		this.smartArtPreviewManager = null;
 		this.textArtPreviewManager = null;
 		this.shapeElementId        = null;
 		// Chart insertion mode in document editor
@@ -168,6 +169,7 @@
 		this.documentLoadGeneration = 0;
 		this._networkOpenState = null;
 		this.wopiRefreshRequestId = 0;
+		this._smartArtInsertRequestId = 0;
 		this.activeFontLoadAction = null;
 		this.activeImageLoadAction = null;
 		this.isApplyChangesActionActive = false;
@@ -1796,24 +1798,51 @@
 	{
 		return null;
 	};
+	baseEditorsApi.prototype._loadSmartArtForInsert = function (nSmartArtType, oOptions) {
+		if (oOptions && oOptions.placeholder && this.WordControl) this.WordControl.m_bIsMouseLock = false;
+		const oCache = AscCommon.g_oBinarySmartArts;
+		if (!oCache || typeof oCache.hasSmartArtType !== 'function' || !oCache.hasSmartArtType(nSmartArtType)) return;
+		const fIsTargetValid = oOptions && oOptions.isTargetValid;
+		const fApplyInsert = oOptions && oOptions.applyInsert;
+		if (this.isAbortingDocumentLoad || this.isDocumentLoadComplete === false || (typeof fIsTargetValid === 'function' && !fIsTargetValid())) return;
+
+		const oThis = this;
+		const nRequestId = (this._smartArtInsertRequestId = (this._smartArtInsertRequestId || 0) + 1);
+		const nGeneration = this.documentLoadGeneration || 0;
+		function isCurrentValid() {
+			return oThis._smartArtInsertRequestId === nRequestId && (oThis.documentLoadGeneration || 0) === nGeneration &&
+				!oThis.isAbortingDocumentLoad && oThis.isDocumentLoadComplete !== false &&
+				(typeof fIsTargetValid !== 'function' || !!fIsTargetValid());
+		}
+
+		oCache.checkLoadDrawing().then(function () {
+			if (!isCurrentValid()) return false;
+			return oCache.checkLoadData(nSmartArtType).then(function () { return true; });
+		}).then(function (bReady) {
+			if (!bReady || !isCurrentValid() || !oCache.getDrawingInfo(nSmartArtType) || !oCache.getDataBinary(nSmartArtType)) return;
+			if (typeof fApplyInsert === 'function') fApplyInsert();
+		}, function () {
+			if (isCurrentValid()) oThis.sendEvent("asc_onError", Asc.c_oAscError.ID.DownloadError, Asc.c_oAscError.Level.NoCritical);
+		});
+	};
+	baseEditorsApi.prototype._applyControllerSmartArtInsert = function (nSmartArtType, oPlaceholderObject) {
+		AscCommon.History.Create_NewPoint(AscDFH.historydescription_Document_AddSmartArt);
+		const oSmartArt = new AscFormat.SmartArt();
+		oSmartArt.fillByPreset(nSmartArtType);
+		const oController = this.getGraphicController();
+		this._createSmartArt(oSmartArt, oPlaceholderObject);
+		oController.clearTrackObjects();
+		oController.clearPreTrackObjects();
+		oController.updateOverlay();
+		oController.changeCurrentState(new AscFormat.NullState(oController));
+		oController.updateSelectionState();
+		return oSmartArt;
+	};
 	baseEditorsApi.prototype.asc_createSmartArt = function (nSmartArtType, oPlaceholderObject) {
 		const oThis = this;
-		AscCommon.g_oBinarySmartArts.checkLoadDrawing().then(function()
-		{
-			return AscCommon.g_oBinarySmartArts.checkLoadData(nSmartArtType);
-		}).then(function()
-		{
-			AscCommon.History.Create_NewPoint(AscDFH.historydescription_Document_AddSmartArt);
-			const oSmartArt = new AscFormat.SmartArt();
-			oSmartArt.fillByPreset(nSmartArtType);
-			const oController = oThis.getGraphicController();
-			oThis._createSmartArt(oSmartArt, oPlaceholderObject);
-			oController.clearTrackObjects();
-			oController.clearPreTrackObjects();
-			oController.updateOverlay();
-			oController.changeCurrentState(new AscFormat.NullState(oController));
-			oController.updateSelectionState();
-			return oSmartArt;
+		this._loadSmartArtForInsert(nSmartArtType, {
+			placeholder: oPlaceholderObject,
+			applyInsert: function () { oThis._applyControllerSmartArtInsert(nSmartArtType, oPlaceholderObject); }
 		});
 	};
 	baseEditorsApi.prototype.forceSave = function()
@@ -3097,6 +3126,8 @@
 	};
 	baseEditorsApi.prototype.asc_generateSmartArtPreviews = function(nTypeOfSection)
 	{
+		if (!this.smartArtPreviewManager)
+			return;
 		return this.smartArtPreviewManager.Begin(nTypeOfSection);
 	};
 	// Images & Charts & TextArts
@@ -3760,6 +3791,8 @@
 
 			if (this.ThemeLoader && this.ThemeLoader.cancelLoadTheme)
 				this.ThemeLoader.cancelLoadTheme(pendingNotifications);
+			if (this.smartArtPreviewManager && this.smartArtPreviewManager.cancel)
+				this.smartArtPreviewManager.cancel(pendingNotifications);
 			if (this.FontLoader && this.FontLoader.cancelDocumentLoad)
 				this.FontLoader.cancelDocumentLoad();
 			if (this.ImageLoader && this.ImageLoader.cancelDocumentLoad)

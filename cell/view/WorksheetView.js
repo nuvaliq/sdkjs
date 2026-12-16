@@ -1420,9 +1420,12 @@ function isAllowPasteLink(pastedWb) {
 	};
 	WorksheetView.prototype._getRowTop = function (i) {
 		var l = this.rows.length;
-		return (i < l) ? this.rows[i].top : (((0 === l) ? this.cellsTop :
-            this.rows[l - 1].top + this.rows[l - 1].height) + (!this.model.isDefaultHeightHidden()) *
-            Asc.round(this.defaultRowHeightPx * this.getZoom()) * (i - l));
+		if (i < l) {
+			return this.cellsTop + this.rows[i].top;
+		}
+		var lastRowBottom = l ? this.rows[l - 1].top + this.rows[l - 1].height : 0;
+		return this.cellsTop + lastRowBottom + (!this.model.isDefaultHeightHidden()) *
+			Asc.round(this.defaultRowHeightPx * this.getZoom()) * (i - l);
 	};
 
     WorksheetView.prototype.getCellTop = function (row, units) {
@@ -2962,28 +2965,34 @@ function isAllowPasteLink(pastedWb) {
 		r.descender = this.defaultRowDescender;
 	};
 
+    WorksheetView.prototype._getHeaderColumnWidth = function () {
+        if (false === this.model.getSheetView().asc_getShowRowColHeaders()) {
+            return 0;
+        }
+        // Convert the number of row digits to characters and then to pixels.
+        var numDigit = Math.max(AscCommonExcel.calcDecades(this.visibleRange.r2 + 1), 3);
+        var nCharCount = this.model.charCountToModelColWidth(numDigit);
+        return Asc.round(this.model.modelColWidthToColWidth(nCharCount) * this.getZoom() * this.getRetinaPixelRatio());
+    };
+
     /** Calculates the header column width */
     WorksheetView.prototype._calcHeaderColumnWidth = function () {
     	var old = this.cellsLeft;
-        if (false === this.model.getSheetView().asc_getShowRowColHeaders()) {
-            this.headersWidth = 0;
-        } else {
-            // Header column width is calculated as - max number of digits in a row - convert to characters - convert to pixels
-            var numDigit = Math.max(AscCommonExcel.calcDecades(this.visibleRange.r2 + 1), 3);
-            var nCharCount = this.model.charCountToModelColWidth(numDigit);
-            this.headersWidth = Asc.round(this.model.modelColWidthToColWidth(nCharCount) * this.getZoom() * this.getRetinaPixelRatio());
-        }
+        this.headersWidth = this._getHeaderColumnWidth();
         //todo equating headersLeft and groupWidth. Need to review!
         this.headersLeft = this.ignoreGroupSize ? 0 : this.groupWidth;
         this.cellsLeft = this.headersLeft + this.headersWidth;
         return old !== this.cellsLeft;
     };
 
-    /** Calculates the header row height */
-    WorksheetView.prototype._calcHeaderRowHeight = function () {
-		this.headersHeight = (false === this.model.getSheetView().asc_getShowRowColHeaders()) ? 0 :
+	WorksheetView.prototype._getHeaderRowHeight = function () {
+		return (false === this.model.getSheetView().asc_getShowRowColHeaders()) ? 0 :
 			Asc.round(this.headersHeightByFont * this.getZoom());
+	};
 
+	/** Calculates the header row height */
+	WorksheetView.prototype._calcHeaderRowHeight = function () {
+		this.headersHeight = this._getHeaderRowHeight();
 		//todo equating headersTop and groupHeight. Need to review!
 		this.headersTop = this.ignoreGroupSize ? 0 : this.groupHeight;
         this.cellsTop = this.headersTop + this.headersHeight;
@@ -3014,7 +3023,7 @@ function isAllowPasteLink(pastedWb) {
      * @param {AscCommonExcel.recalcType} type
      */
     WorksheetView.prototype._calcHeightRows = function (type) {
-        var y = this.cellsTop;
+        var y = 0;
         var l = this.model.getRowsCount();
         var i = 0;
 
@@ -3022,7 +3031,9 @@ function isAllowPasteLink(pastedWb) {
             this.rows = [];
         } else if (AscCommonExcel.recalcType.newLines === type) {
             i = this.rows.length;
-            y = this._getRowTop(i);
+            if (i) {
+                y = this.rows[i - 1].top + this.rows[i - 1].height;
+            }
         }
         for (; i < l; ++i) {
 			this._calcHeightRow(y, i);
@@ -3088,7 +3099,7 @@ function isAllowPasteLink(pastedWb) {
     WorksheetView.prototype._updateRowPositions = function () {
     	// ToDo add updateStart. See _updateColumnPositions
 
-        var y = this.cellsTop;
+        var y = 0;
         for (var l = this.rows.length, i = 0; i < l; ++i) {
             this.rows[i].top = y;
             y += this.rows[i].height;
@@ -3273,11 +3284,14 @@ function isAllowPasteLink(pastedWb) {
 		let pageWidthWithoutFieldsHeadings = ((pageWidth - pageRightField - pageLeftField) / vector_koef);
 		let pageHeightWithoutFieldsHeadings = ((pageHeight - pageBottomField - pageTopField) / vector_koef);
 
+		const hasGroups = this.groupWidth || this.groupHeight;
+		const headersWidth = hasGroups ? this._getHeaderColumnWidth() : this.headersWidth;
+		const headersHeight = hasGroups ? this._getHeaderRowHeight() : this.headersHeight;
 		let _retinaPixelRatio = this.getRetinaPixelRatio();
 		if (pageHeadings) {
 			// Drawing headers, need to shift a bit
-			leftFieldInPx += startPrintPreview ? (this.cellsLeft * scale) / _retinaPixelRatio : this.cellsLeft / _retinaPixelRatio;
-			topFieldInPx += startPrintPreview ? (this.cellsTop * scale) / _retinaPixelRatio : this.cellsTop / _retinaPixelRatio;
+			leftFieldInPx += startPrintPreview ? (headersWidth * scale) / _retinaPixelRatio : headersWidth / _retinaPixelRatio;
+			topFieldInPx += startPrintPreview ? (headersHeight * scale) / _retinaPixelRatio : headersHeight / _retinaPixelRatio;
 		}
 
 		//TODO when comparing page calculation results depending on scale - LO gives similar results, MS - different. Need to review!
@@ -3499,8 +3513,8 @@ function isAllowPasteLink(pastedWb) {
 					}
 					isCalcColumnsWidth = false;
 					if (pageHeadings) {
-						currentWidth += this.cellsLeft;
-						currentWidthReal += this.cellsLeft;
+						currentWidth += headersWidth;
+						currentWidthReal += headersWidth;
 					}
 
 					if (startPrintPreview && (bFitToWidth || bFitToHeight)) {
@@ -3529,8 +3543,8 @@ function isAllowPasteLink(pastedWb) {
 			}
 
 			if (pageHeadings) {
-				currentHeight += this.cellsTop;
-				currentHeightReal += this.cellsTop;
+				currentHeight += headersHeight;
+				currentHeightReal += headersHeight;
 			}
 			
 			if (rightBorderWidth) {
@@ -3805,7 +3819,9 @@ function isAllowPasteLink(pastedWb) {
 		var ignorePrintArea = adjustPrint ? adjustPrint.asc_getIgnorePrintArea() : null;
 		var printArea = !ignorePrintArea && _printArea;
 
-		this.recalcPrintScale();
+		if (!this.usePrintScale) {
+			this.recalcPrintScale();
+		}
 
 		var oldPagePrintOptions;
 		if(this.model.PagePrintOptions) {
@@ -3822,13 +3838,6 @@ function isAllowPasteLink(pastedWb) {
 			});
 			return res && res.length ? res : null;
 		};
-
-		//TODO for printing, group size should not be taken into account
-		if(this.groupWidth || this.groupHeight) {
-			this.ignoreGroupSize = true;
-			this._calcHeaderColumnWidth();
-			this._calcHeaderRowHeight();
-		}
 
 		var printAreaRanges = !printOnlySelection && printArea ? getPrintAreaRanges() : null;
 		var pageSetup = pageOptions.asc_getPageSetup();
@@ -3947,12 +3956,6 @@ function isAllowPasteLink(pastedWb) {
 		if(oldPagePrintOptions) {
 			this.model.PagePrintOptions = oldPagePrintOptions;
 		}
-
-		if(this.groupWidth || this.groupHeight) {
-			this.ignoreGroupSize = false;
-			this._calcHeaderColumnWidth();
-			this._calcHeaderRowHeight();
-		}
 	};
 
     WorksheetView.prototype.printForOleObject = function (oRange) {
@@ -3975,7 +3978,7 @@ function isAllowPasteLink(pastedWb) {
 		oRangeSizes.height += 3;
 		return oRangeSizes;
 	};
-	WorksheetView.prototype.drawForPrint = function (drawingCtx, printPagesData, indexPrintPage, pages) {
+	WorksheetView.prototype.drawForPrint = function (drawingCtx, printPagesData, indexPrintPage, pages, pagesModeDataBySheet) {
 		let t = this;
 		let countPrintPages = pages && pages.length;
 
@@ -4019,6 +4022,21 @@ function isAllowPasteLink(pastedWb) {
 			}
 			drawingCtx.EndPage && drawingCtx.EndPage();
 		} else {
+			let pagesModeData = this.pagesModeData;
+			if (!pagesModeData && printPagesData.pageGridLines && this.isPageBreakPreview(true)) {
+				pagesModeData = pagesModeDataBySheet?.get(this);
+				if (!pagesModeData) {
+					const usePrintScale = this.usePrintScale;
+					this.usePrintScale = true;
+					try {
+						pagesModeData = this._getPagesModeData();
+					} finally {
+						this.usePrintScale = usePrintScale;
+					}
+					pagesModeDataBySheet?.set(this, pagesModeData);
+				}
+			}
+
 			let printScale = (printPagesData && printPagesData.scale) ? printPagesData.scale : this.getPrintScale();
 			if (this.getRightToLeft()) {
 				let renderingSettings = this.getRenderingSettings();
@@ -4053,8 +4071,17 @@ function isAllowPasteLink(pastedWb) {
 				}
 			}
 
-			//TODO for printing, group size should not be taken into account
-			if(this.groupWidth || this.groupHeight) {
+			let screenHeaders;
+			if (this.groupWidth || this.groupHeight) {
+				screenHeaders = {
+					ignoreGroupSize: this.ignoreGroupSize,
+					headersLeft: this.headersLeft,
+					headersTop: this.headersTop,
+					headersWidth: this.headersWidth,
+					headersHeight: this.headersHeight,
+					cellsLeft: this.cellsLeft,
+					cellsTop: this.cellsTop
+				};
 				this.ignoreGroupSize = true;
 				this._calcHeaderColumnWidth();
 				this._calcHeaderRowHeight();
@@ -4149,7 +4176,7 @@ function isAllowPasteLink(pastedWb) {
 					t.model.PagePrintOptions.pageSetup.scale = printPagesData.scale;
 				}
 				// Draw cells and borders
-				t._drawCellsAndBorders(drawingCtx, range, offsetX, offsetY);
+				t._drawCellsAndBorders(drawingCtx, range, offsetX, offsetY, pagesModeData);
 				if (_modelPagesOptions) {
 					t.model.PagePrintOptions = _modelPagesOptions;
 				} else {
@@ -4354,10 +4381,8 @@ function isAllowPasteLink(pastedWb) {
 
 			this.usePrintScale = false;
 
-			if(this.groupWidth || this.groupHeight) {
-				this.ignoreGroupSize = false;
-				this._calcHeaderColumnWidth();
-				this._calcHeaderRowHeight();
+			if (screenHeaders) {
+				Object.assign(this, screenHeaders);
 			}
 
 			let oWatermark = window['Asc']['editor'].watermarkDraw;
@@ -4578,13 +4603,6 @@ function isAllowPasteLink(pastedWb) {
 	};
 
 	WorksheetView.prototype.calcPrintScale = function(width, height, _selection, ignorePrintArea) {
-		//TODO for printing, group size should not be taken into account
-		if(this.groupWidth || this.groupHeight) {
-			this.ignoreGroupSize = true;
-			this._calcHeaderColumnWidth();
-			this._calcHeaderRowHeight();
-		}
-
 		var pageOptions = this.model.PagePrintOptions;
 		var pageMargins, pageSetup, pageGridLines, pageHeadings;
 		if (pageOptions) {
@@ -4658,8 +4676,9 @@ function isAllowPasteLink(pastedWb) {
 		var leftFieldInPx = pageLeftField / vector_koef + 1;
 		var topFieldInPx = pageTopField / vector_koef + 1;
 
-		let _cellsLeft = this.cellsLeft;
-		let _cellsTop = this.cellsTop;
+		const hasGroups = this.groupWidth || this.groupHeight;
+		const _cellsLeft = hasGroups ? this._getHeaderColumnWidth() : this.headersWidth;
+		const _cellsTop = hasGroups ? this._getHeaderRowHeight() : this.headersHeight;
 
 		//TODO ms calculates exactly like this - header sizes are added to fields each time. need to verify!
 		//if (pageHeadings) {
@@ -4798,12 +4817,6 @@ function isAllowPasteLink(pastedWb) {
 			minScale = 100;
 		}
 
-		if(this.groupWidth || this.groupHeight) {
-			this.ignoreGroupSize = false;
-			this._calcHeaderColumnWidth();
-			this._calcHeaderRowHeight();
-		}
-
 		return minScale;
 	};
 
@@ -4824,6 +4837,9 @@ function isAllowPasteLink(pastedWb) {
 		}
 		this._recalculate();
 		this.handlers.trigger("checkLastWork");
+		if (this.isPageBreakPreview(true) && !this.pagesModeData) {
+			this.pagesModeData = this._getPagesModeData();
+		}
 		this._clean();
 		this._drawCorner();
 		this._drawColumnHeaders(null);
@@ -5666,7 +5682,7 @@ function isAllowPasteLink(pastedWb) {
 		//added here because rendering happens simultaneously with grid rendering
 		//and rendering happens in two stages - first text - before grid lines, then print lines - after grid lines
 		//therefore calculation is done once
-		if (this.isPageBreakPreview() && !this.pagesModeData) {
+		if (!this.usePrintScale && this.isPageBreakPreview(true) && !this.pagesModeData) {
 			this.pagesModeData = this._getPagesModeData(range);
 		}
 
@@ -6049,7 +6065,7 @@ function isAllowPasteLink(pastedWb) {
 		return true;
 	};
 
-	WorksheetView.prototype._drawCellsAndBorders = function (drawingCtx, range, offsetXForDraw, offsetYForDraw) {
+	WorksheetView.prototype._drawCellsAndBorders = function (drawingCtx, range, offsetXForDraw, offsetYForDraw, pagesModeData) {
 		if (range === undefined) {
 			range = this.visibleRange;
 		}
@@ -6085,12 +6101,12 @@ function isAllowPasteLink(pastedWb) {
 			if (renderingSettings && renderingSettings.isSkipRowBG(range.r1, row)) {
 				continue;
 			}
-			this._drawRowBG(drawingCtx, row, range.c1, range.c2, offsetX, offsetY, mergedCells, null, cfIterator);
+			this._drawRowBG(drawingCtx, row, range.c1, range.c2, offsetX, offsetY, mergedCells, null, cfIterator, pagesModeData);
 		}
 		// draw merged cells at last stage to fix cells background issue
 		for (let i in mergedCells) {
 			mc = mergedCells[i];
-			this._drawRowBG(drawingCtx, mc.r1, mc.c1, mc.c1, offsetX, offsetY, null, mc, cfIterator);
+			this._drawRowBG(drawingCtx, mc.r1, mc.c1, mc.c1, offsetX, offsetY, null, mc, cfIterator, pagesModeData);
 		}
 
 		this._drawSparklines(drawingCtx, range, offsetX, offsetY);
@@ -6124,7 +6140,7 @@ function isAllowPasteLink(pastedWb) {
     };
 
     /** Draws cell background in row */
-    WorksheetView.prototype._drawRowBG = function (drawingCtx, row, colStart, colEnd, offsetX, offsetY, mergedCells, mc, cfIterator) {
+    WorksheetView.prototype._drawRowBG = function (drawingCtx, row, colStart, colEnd, offsetX, offsetY, mergedCells, mc, cfIterator, pagesModeData) {
 		var height = this._getRowHeight(row);
 		if (0 === height && mergedCells) {
 			return;
@@ -6169,7 +6185,7 @@ function isAllowPasteLink(pastedWb) {
 			}
 
 			//without merged -> merged after, because part of merged can
-			if (this.isPageBreakPreview(true) && !mc && this.pagesModeDataContains(col, row) === false) {
+			if (this.isPageBreakPreview(true) && !mc && this.pagesModeDataContains(col, row, pagesModeData) === false) {
 				findFillColor = this.settings.cells.defaultState.border;
 			}
 
@@ -6194,7 +6210,7 @@ function isAllowPasteLink(pastedWb) {
 			if (this.isPageBreakPreview(true) && mc) {
 				for (let r = mc.r1; r <= mc.r2; r++) {
 					for (let n = mc.c1; n <= mc.c2; n++) {
-						if (this.pagesModeDataContains(n, r) === false) {
+						if (this.pagesModeDataContains(n, r, pagesModeData) === false) {
 							var _height = this._getRowHeight(r);
 							var _top = this._getRowTop(r);
 							var _width = this._getColumnWidth(n);
@@ -7251,7 +7267,7 @@ function isAllowPasteLink(pastedWb) {
 
 	WorksheetView.prototype._drawPageBreakPreviewText = function (drawingCtx, range, leftFieldInPx, topFieldInPx) {
 
-		if(!this.isPageBreakPreview(true)) {
+		if (drawingCtx || this.usePrintScale || !this.isPageBreakPreview(true)) {
 			return;
 		}
 
@@ -9353,7 +9369,10 @@ function isAllowPasteLink(pastedWb) {
             // Removed this from _calcCellsTextMetrics, since call was for each sector (caused slowdowns: bug 20388)
             // Code needed for bug http://bugzilla.onlyoffice.com/show_bug.cgi?id=13875
             this._updateRowPositions();
-            this._calcVisibleRows();
+            if (!this.usePrintScale) {
+                this._calcVisibleRows();
+                this._updateDrawingArea();
+            }
 
             if (this.objectRender) {
                 this.objectRender.updateDrawingsTransform({target: c_oTargetType.RowResize, row: firstUpdateRow});
@@ -27507,11 +27526,11 @@ function isAllowPasteLink(pastedWb) {
 		this.pagesModeData = null;
 	};
 
-	WorksheetView.prototype.pagesModeDataContains = function (col, row) {
+	WorksheetView.prototype.pagesModeDataContains = function (col, row, pagesModeData = this.pagesModeData) {
 		let res = null;
-		if (this.isPageBreakPreview(true) && this.pagesModeData && this.pagesModeData.printPages) {
+		if (this.isPageBreakPreview(true) && pagesModeData && pagesModeData.printPages) {
 			res = false;
-			let printPages = this.pagesModeData.printPages;
+			let printPages = pagesModeData.printPages;
 			for (let i = 0; i < printPages.length; i++) {
 				if (printPages[i].page && printPages[i].page.pageRange && printPages[i].page.pageRange.contains(col, row)) {
 					res = true;

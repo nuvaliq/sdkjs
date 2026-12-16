@@ -4313,9 +4313,44 @@ background-repeat: no-repeat;\
 		}
 	};
 	asc_docs_api.prototype.getDrawingDocument = function () {
-		return this.WordControl.m_oDrawingDocument;
+		return this.WordControl ? this.WordControl.m_oDrawingDocument : null;
 	};
 	asc_docs_api.prototype.getLogicDocument = asc_docs_api.prototype.private_GetLogicDocument;
+	asc_docs_api.prototype.asc_createSmartArt = function (nSmartArtType, oPlaceholderObject) {
+		const oThis = this;
+		function captureTarget() {
+			const oDoc = oThis.getLogicDocument();
+			const oController = oThis.getGraphicController();
+			const oDrawingObjects = oThis.getDrawingObjects();
+			const oSlide = oDoc && oDoc.GetCurrentSlide ? oDoc.GetCurrentSlide() : null;
+			if (!oDoc || !oController || !oDrawingObjects || !oSlide) return null;
+			if ((oDoc.IsFocusOnNotes && oDoc.IsFocusOnNotes()) || oDrawingObjects !== oSlide || (oDoc.CanEdit && !oDoc.CanEdit())) return null;
+			if (AscCommon.CollaborativeEditing && AscCommon.CollaborativeEditing.Get_GlobalLock && AscCommon.CollaborativeEditing.Get_GlobalLock()) return null;
+			const oLock = oSlide.deleteLock && oSlide.deleteLock.Lock;
+			const nType = oLock && (typeof oLock.Get_Type === 'function' ? oLock.Get_Type() : oLock.Type);
+			if (!oLock || (nType !== AscCommon.c_oAscLockTypes.kLockTypeMine && nType !== AscCommon.c_oAscLockTypes.kLockTypeNone)) return null;
+			if (!oSlide.cSld || !Array.isArray(oSlide.cSld.spTree)) return null;
+			let oPh = null;
+			if (oPlaceholderObject) {
+				if (oPlaceholderObject.id === undefined || oPlaceholderObject.id === null || !AscCommon.g_oTableId) return null;
+				oPh = AscCommon.g_oTableId.Get_ById(oPlaceholderObject.id);
+				if (!oPh || oSlide.cSld.spTree.indexOf(oPh) === -1 || typeof oPh.isEmptyPlaceholder !== 'function' || !oPh.isEmptyPlaceholder()) return null;
+			}
+			return {doc: oDoc, slide: oSlide, placeholderObj: oPh};
+		}
+		const oInitial = captureTarget();
+		this._loadSmartArtForInsert(nSmartArtType, {
+			placeholder: oPlaceholderObject,
+			isTargetValid: function () {
+				const oCur = oInitial && captureTarget();
+				return !!oCur && oCur.doc === oInitial.doc && oCur.slide === oInitial.slide && oCur.placeholderObj === oInitial.placeholderObj;
+			},
+			applyInsert: function () {
+				if (oPlaceholderObject && oInitial.doc.Document_Is_SelectionLocked(AscCommon.changestype_Drawing_Props, undefined, undefined, [oInitial.placeholderObj])) return;
+				oThis._applyControllerSmartArtInsert(nSmartArtType, oPlaceholderObject);
+			}
+		});
+	};
 	asc_docs_api.prototype._createSmartArt = function (oSmartArt, oPlaceholder)
 	{
 		const oLogicDocument = this.getLogicDocument();
@@ -4328,37 +4363,23 @@ background-repeat: no-repeat;\
 		oSmartArt.setDrawingObjects(oDrawingObjects);
 		oSmartArt.setParent(oDrawingObjects);
 		oSmartArt.setRecalculateInfo();
-		let oPh;
-		let bLocked = false;
+		var oSlide = oLogicDocument.GetCurrentSlide();
 		if (oPlaceholder)
 		{
-			this.WordControl.m_bIsMouseLock = false;
-			oPh = AscCommon.g_oTableId.Get_ById(oPlaceholder.id);
-			if (oPh)
-			{
-				if (oLogicDocument.Document_Is_SelectionLocked(AscCommon.changestype_Drawing_Props, undefined, undefined, [oPh]))
-				{
-					bLocked = true;
-				}
-				else
-				{
-					const nWidth = oPh.extX;
-					const nHeight = oPh.extY;
-					oSmartArt.fitForSizes(nHeight, nWidth);
-					const nX = oPh.x + oPh.extX / 2 - oSmartArt.spPr.xfrm.extX / 2;
-					const nY = oPh.y + oPh.extY / 2 - oSmartArt.spPr.xfrm.extY / 2;
-					oSmartArt.spPr.xfrm.setOffX(nX);
-					oSmartArt.spPr.xfrm.setOffY(nY);
-				}
-			}
-			else
+			if (this.WordControl)
+				this.WordControl.m_bIsMouseLock = false;
+			const oPh = AscCommon.g_oTableId.Get_ById(oPlaceholder.id);
+			if (!oPh)
 			{
 				return;
 			}
-		}
-		var oSlide = oLogicDocument.GetCurrentSlide();
-		if (oPh && !bLocked)
-		{
+			const nWidth = oPh.extX;
+			const nHeight = oPh.extY;
+			oSmartArt.fitForSizes(nHeight, nWidth);
+			const nX = oPh.x + oPh.extX / 2 - oSmartArt.spPr.xfrm.extX / 2;
+			const nY = oPh.y + oPh.extY / 2 - oSmartArt.spPr.xfrm.extY / 2;
+			oSmartArt.spPr.xfrm.setOffX(nX);
+			oSmartArt.spPr.xfrm.setOffY(nY);
 			oSlide.replaceSp(oPh, oSmartArt);
 		}
 		else
@@ -10211,6 +10232,7 @@ background-repeat: no-repeat;\
 	
 	asc_docs_api.prototype['SetDrawImagePreviewBulletForMenu']		= asc_docs_api.prototype.SetDrawImagePreviewBulletForMenu;
 	asc_docs_api.prototype['asc_EditSelectAll']		                = asc_docs_api.prototype.asc_EditSelectAll;
+	asc_docs_api.prototype['asc_createSmartArt']		                = asc_docs_api.prototype.asc_createSmartArt;
 
 	// mobile
 	asc_docs_api.prototype["asc_GetDefaultTableStyles"]           	= asc_docs_api.prototype.asc_GetDefaultTableStyles;

@@ -190,98 +190,171 @@
 	c_oAscSmartArtTypesToNameBinRelationShip[Asc.c_oAscSmartArtTypes.VerticalPictureList] = "Vertical_Picture_List";
 	c_oAscSmartArtTypesToNameBinRelationShip[Asc.c_oAscSmartArtTypes.VerticalProcess] = "Vertical_Process";
 
-	function CSmartArtBinCache()
-	{
-		this.dataBin = {};
-		this.drawingBin = {
-			shifts: {},
-			bin   : undefined
-		};
+	const hasOwn = Object.prototype.hasOwnProperty;
+
+	function toByteView(arrStream) {
+		if (Array.isArray(arrStream)) return arrStream;
+		if (ArrayBuffer.isView(arrStream) && arrStream.BYTES_PER_ELEMENT === 1) {
+			return new Uint8Array(arrStream.buffer, arrStream.byteOffset, arrStream.byteLength);
+		}
+		return null;
 	}
 
-	CSmartArtBinCache.prototype.getDataBinary = function (nSmartArtType)
-	{
-		return this.dataBin[nSmartArtType];
+	function copyBytes(arrBytes, nStart, nLength) {
+		if (!Array.isArray(arrBytes)) return new Uint8Array(arrBytes.subarray(nStart, nStart + nLength));
+		const oOut = new Uint8Array(nLength);
+		for (let i = 0; i < nLength; i++) oOut[i] = arrBytes[nStart + i];
+		return oOut;
+	}
+
+	function CSmartArtBinCache() {
+		this.dataBin = {};
+		this.drawingBin = { shifts: {}, bin: undefined };
+		this.drawingPromise = null;
+		this.dataPromises = {};
+		this.drawingNeedBust = false;
+		this.dataNeedBust = {};
+		this.retryCounter = 0;
+	}
+
+	CSmartArtBinCache.prototype.hasSmartArtType = function (nSmartArtType) {
+		return (typeof nSmartArtType === 'number' || typeof nSmartArtType === 'string') &&
+			hasOwn.call(c_oAscSmartArtTypesToNameBinRelationShip, nSmartArtType);
 	};
-	CSmartArtBinCache.prototype.getDrawingInfo = function (nSmartArtType)
-	{
-		const nShift = this.drawingBin.shifts[nSmartArtType];
-		if (nShift !== undefined)
-		{
-			return {pos: nShift, bin: this.drawingBin.bin};
+
+	CSmartArtBinCache.prototype.getDataBinary = function (nSmartArtType) {
+		return (typeof nSmartArtType === 'number' || typeof nSmartArtType === 'string') &&
+			hasOwn.call(this.dataBin, nSmartArtType) ? this.dataBin[nSmartArtType] : undefined;
+	};
+
+	CSmartArtBinCache.prototype.getDrawingInfo = function (nSmartArtType) {
+		if (this.drawingBin.bin && (typeof nSmartArtType === 'number' || typeof nSmartArtType === 'string') &&
+			hasOwn.call(this.drawingBin.shifts, nSmartArtType)) {
+			return {pos: this.drawingBin.shifts[nSmartArtType], bin: this.drawingBin.bin};
 		}
 	};
 
-	CSmartArtBinCache.prototype.checkLoadDrawing = function ()
-	{
+	CSmartArtBinCache.prototype._getRequestUrl = function (sBaseUrl, bBypassCache) {
+		const sProtocol = window.location && window.location.protocol;
+		if (!bBypassCache || (sProtocol !== 'http:' && sProtocol !== 'https:')) return sBaseUrl;
+		const sToken = (++this.retryCounter) + '-' + Date.now() + '-' + Math.floor(Math.random() * 0x100000000).toString(36);
+		return sBaseUrl + (sBaseUrl.indexOf('?') === -1 ? '?' : '&') + '_r=' + sToken;
+	};
+
+	CSmartArtBinCache.prototype._loadResource = function (sBaseUrl, nDataType, fParse) {
 		const oThis = this;
-		return new Promise(function (resolve)
-		{
-			if (oThis.drawingBin.bin)
-			{
-				resolve();
+		const bIsData = nDataType !== null;
+		const bBypassCache = bIsData ? (hasOwn.call(this.dataNeedBust, nDataType) && this.dataNeedBust[nDataType]) : this.drawingNeedBust;
+		let bSettled = false;
+		let oPromise;
+		oPromise = new Promise(function (resolve, reject) {
+			function finish(oError) {
+				if (bSettled) return;
+				bSettled = true;
+				if (bIsData) {
+					if (oThis.dataPromises[nDataType] === oPromise) delete oThis.dataPromises[nDataType];
+					if (oError) oThis.dataNeedBust[nDataType] = true;
+					else delete oThis.dataNeedBust[nDataType];
+				} else {
+					if (oThis.drawingPromise === oPromise) oThis.drawingPromise = null;
+					oThis.drawingNeedBust = Boolean(oError);
+				}
+				if (oError) reject(oError);
+				else resolve();
 			}
-			else if (!(window["NATIVE_EDITOR_ENJINE"] || oThis.drawingBin.bin === null))
-			{
-				oThis.drawingBin.bin = null;
-				AscCommon.loadFileContent('../../../../sdkjs/common/SmartArts/SmartArtDrawing/SmartArtDrawings.bin', function (httpRequest)
-				{
-					if (httpRequest && httpRequest.response)
-					{
-						const arrStream = AscCommon.initStreamFromResponse(httpRequest);
-						AscCommon.g_oBinarySmartArts.initDrawingFromBin(arrStream);
-						resolve();
+			try {
+				AscCommon.loadFileContent(oThis._getRequestUrl(sBaseUrl, bBypassCache), function (httpRequest) {
+					if (!httpRequest || !httpRequest.response) return finish(new Error('Failed to load SmartArt resource'));
+					try {
+						fParse(AscCommon.initStreamFromResponse(httpRequest));
+						finish(null);
+					} catch (oErr) {
+						finish(oErr || new Error('Failed to parse SmartArt resource'));
 					}
 				}, 'arraybuffer');
+			} catch (oErr) {
+				finish(oErr || new Error('Failed to request SmartArt resource'));
 			}
+		});
+		if (!bSettled) {
+			if (bIsData) this.dataPromises[nDataType] = oPromise;
+			else this.drawingPromise = oPromise;
+		}
+		return oPromise;
+	};
+
+	CSmartArtBinCache.prototype.checkLoadDrawing = function () {
+		if (this.drawingBin.bin) return Promise.resolve();
+		if (window["NATIVE_EDITOR_ENJINE"]) return Promise.reject(new Error('SmartArt drawings are not preloaded'));
+		if (this.drawingPromise) return this.drawingPromise;
+		const oThis = this;
+		return this._loadResource('../../../../sdkjs/common/SmartArts/SmartArtDrawing/SmartArtDrawings.bin', null, function (arrStream) {
+			oThis.initDrawingFromBin(arrStream);
 		});
 	};
 
-	CSmartArtBinCache.prototype.initDrawingFromBin = function (arrStream)
-	{
-		const oFileStream = new AscCommon.FileStream(arrStream, arrStream.length);
+	CSmartArtBinCache.prototype.initDrawingFromBin = function (arrStream) {
+		const arrBytes = toByteView(arrStream);
+		const nSize = arrBytes ? arrBytes.length : 0;
+		if (!arrBytes || nSize < 15) throw new Error('Invalid SmartArt drawings binary');
 
-		oFileStream.GetUChar();
-		let nLength = oFileStream.GetULong();
-		this.drawingBin.bin = new Uint8Array(oFileStream.GetBuffer(nLength));
+		const oFileStream = new AscCommon.FileStream(arrBytes, nSize);
+		const nTag1 = oFileStream.GetUChar();
+		const nLength = oFileStream.GetULong();
+		if (nTag1 !== 0 || nLength <= 0 || 5 + nLength + 5 > nSize) throw new Error('Invalid SmartArt drawings header');
 
-		oFileStream.GetUChar();
-		const nEnd = oFileStream.cur + oFileStream.GetULong() + 4;
-		while (nEnd > oFileStream.cur)
-		{
+		oFileStream.Seek2(5 + nLength);
+		const nTag2 = oFileStream.GetUChar();
+		const nShiftsLength = oFileStream.GetULong();
+		const nEnd = oFileStream.cur + nShiftsLength;
+		if (nTag2 !== 1 || nShiftsLength < 5 || nEnd > nSize) throw new Error('Invalid SmartArt drawings shift table');
+
+		const oShifts = {};
+		let nParsedCount = 0;
+		while (oFileStream.cur + 5 <= nEnd) {
 			const nType = oFileStream.GetUChar();
-			this.drawingBin.shifts[nType] = oFileStream.GetULong();
+			const nShift = oFileStream.GetULong();
+			const nRecOff = 5 + nShift;
+			if (nShift + 5 > nLength || arrBytes[nRecOff] !== 0) throw new Error('Invalid SmartArt drawing shift');
+			const nRecLen = (arrBytes[nRecOff + 1] | (arrBytes[nRecOff + 2] << 8) | (arrBytes[nRecOff + 3] << 16) | (arrBytes[nRecOff + 4] << 24)) >>> 0;
+			if (nShift + 5 + nRecLen > nLength) throw new Error('Invalid SmartArt drawing record length');
+			oShifts[nType] = nShift;
+			nParsedCount++;
 		}
+		if (nParsedCount === 0) throw new Error('Empty SmartArt drawings shift table');
+
+		this.drawingBin.bin = copyBytes(arrBytes, 5, nLength);
+		this.drawingBin.shifts = oShifts;
 	};
 
-	CSmartArtBinCache.prototype.initDataFromBin = function (nSmartArtType, arrStream)
-	{
-		this.dataBin[nSmartArtType] = new Uint8Array(arrStream);
+	CSmartArtBinCache.prototype.initDataFromBin = function (nSmartArtType, arrStream) {
+		if (!this.hasSmartArtType(nSmartArtType)) throw new Error('Unknown SmartArt type');
+		const arrBytes = toByteView(arrStream);
+		const nSize = arrBytes ? arrBytes.length : 0;
+		if (!arrBytes || nSize < 24) throw new Error('Invalid SmartArt data binary');
+
+		const oFileStream = new AscCommon.FileStream(arrBytes, nSize);
+		for (let nExpectedTag = 1; nExpectedTag <= 4; nExpectedTag++) {
+			if (oFileStream.cur + 5 > nSize) throw new Error('Invalid SmartArt data block header');
+			const nTag = oFileStream.GetUChar();
+			const nLength = oFileStream.GetULong();
+			if (nTag !== nExpectedTag || nLength <= 0 || oFileStream.cur + nLength > nSize) throw new Error('Invalid SmartArt data block');
+			oFileStream.Seek2(oFileStream.cur + nLength);
+		}
+		if (oFileStream.cur !== nSize) throw new Error('Unexpected trailing bytes in SmartArt data binary');
+
+		this.dataBin[nSmartArtType] = copyBytes(arrBytes, 0, nSize);
 	};
 
-	CSmartArtBinCache.prototype.checkLoadData = function (nSmartArtType)
-	{
+	CSmartArtBinCache.prototype.checkLoadData = function (nSmartArtType) {
+		if (!this.hasSmartArtType(nSmartArtType)) return Promise.reject(new Error('Unknown SmartArt type'));
+		if (hasOwn.call(this.dataBin, nSmartArtType)) return Promise.resolve();
+		if (window["NATIVE_EDITOR_ENJINE"]) return Promise.reject(new Error('SmartArt data is not preloaded'));
+		if (hasOwn.call(this.dataPromises, nSmartArtType)) return this.dataPromises[nSmartArtType];
 		const oThis = this;
-		return new Promise(function (resolve)
-		{
-			if (oThis.dataBin[nSmartArtType])
-			{
-				resolve();
-			}
-			else if (!(window["NATIVE_EDITOR_ENJINE"] || oThis.dataBin[nSmartArtType] === null))
-			{
-				oThis.dataBin[nSmartArtType] = null;
-				const sFileName = c_oAscSmartArtTypesToNameBinRelationShip[nSmartArtType];
-				AscCommon.loadFileContent('../../../../sdkjs/common/SmartArts/SmartArtData/' + sFileName + '.bin', function (httpRequest)
-				{
-					if (httpRequest && httpRequest.response)
-					{
-						const arrStream = AscCommon.initStreamFromResponse(httpRequest);
-						AscCommon.g_oBinarySmartArts.initDataFromBin(nSmartArtType, arrStream);
-						resolve();
-					}
-				}, 'arraybuffer');
-			}
+		const sUrl = '../../../../sdkjs/common/SmartArts/SmartArtData/' + c_oAscSmartArtTypesToNameBinRelationShip[nSmartArtType] + '.bin';
+		return this._loadResource(sUrl, nSmartArtType, function (arrStream) {
+			oThis.initDataFromBin(nSmartArtType, arrStream);
 		});
 	};
 

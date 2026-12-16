@@ -4835,6 +4835,30 @@ var editor;
     return false;
   };
 
+	spreadsheet_api.prototype.asc_createSmartArt = function (nSmartArtType, oPlaceholderObject) {
+		const oThis = this;
+		function captureTarget() {
+			if (!oThis.canEdit() || (oThis.collaborativeEditing && oThis.collaborativeEditing.getGlobalLock && oThis.collaborativeEditing.getGlobalLock()) ||
+				(oThis.asc_getCellEditMode && oThis.asc_getCellEditMode())) return null;
+			const oController = oThis.getGraphicController();
+			const oDrawingObjects = oThis.getDrawingObjects();
+			const oDrawingDocument = oThis.getDrawingDocument();
+			const oWS = oDrawingObjects && oDrawingObjects.getWorksheet ? oDrawingObjects.getWorksheet() : null;
+			if (!oController || !oDrawingObjects || !oDrawingDocument || !oWS || !oWS.model || oWS.model.getSheetProtection(Asc.c_oAscSheetProtectType.objects)) return null;
+			return {controller: oController, drawingObjects: oDrawingObjects, drawingDocument: oDrawingDocument, wsModel: oWS.model};
+		}
+		const oInitial = captureTarget();
+		this._loadSmartArtForInsert(nSmartArtType, {
+			placeholder: oPlaceholderObject,
+			isTargetValid: function () {
+				const oCur = oInitial && captureTarget();
+				return !!oCur && oCur.controller === oInitial.controller && oCur.drawingObjects === oInitial.drawingObjects &&
+					oCur.drawingDocument === oInitial.drawingDocument && oCur.wsModel === oInitial.wsModel;
+			},
+			applyInsert: function () { oThis._applyControllerSmartArtInsert(nSmartArtType, oPlaceholderObject); }
+		});
+	};
+
 	spreadsheet_api.prototype._createSmartArt = function (oSmartArt, oPlaceholder)
 	{
 		const oController = this.getGraphicController();
@@ -10823,6 +10847,7 @@ var editor;
   prot["getJsApi"]= prot.getJsApi;
 
   prot["SetCustomFunctions"] = prot.SetCustomFunctions;
+  prot["asc_createSmartArt"] = prot.asc_createSmartArt;
   
   AscCommon['SpreadsheetEditorApi'] = AscCommon.SpreadsheetEditorApi = spreadsheet_api;
 

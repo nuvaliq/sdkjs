@@ -689,40 +689,81 @@ ChartPreviewManager.prototype.getChartPreviews = function(chartType, arrId, bEmp
 		this.cache = {};
 		this.queue = [];
 		this.typeOfSectionLoad = null;
+		this.loadRequestId = 0;
+		this._isCancelling = false;
 	}
 	SmartArtPreviewDrawer.prototype = Object.create(AscCommon.CActionOnTimerBase.prototype);
 	SmartArtPreviewDrawer.prototype.constructor = SmartArtPreviewDrawer;
 
-	SmartArtPreviewDrawer.prototype.Begin = function (nTypeOfSectionLoad) {
-
-		const oApi = Asc.editor || editor;
-		if(!oApi) {
-			return;
+	SmartArtPreviewDrawer.prototype._isDocumentReady = function (oApi) {
+		if (!oApi || this._isCancelling || oApi.isAbortingDocumentLoad || oApi.isDocumentLoadComplete === false) return false;
+		try {
+			if (!oApi.getDrawingDocument || !oApi.getDrawingDocument()) return false;
+			if (oApi.isPdfEditor && oApi.isPdfEditor() && (!oApi.getLogicDocument || !oApi.getLogicDocument())) return false;
+		} catch (e) {
+			return false;
 		}
+		return true;
+	};
+
+	SmartArtPreviewDrawer.prototype.Begin = function (nTypeOfSectionLoad) {
+		const oApi = Asc.editor || window.editor;
+		if (!oApi || !AscCommon.g_oBinarySmartArts || !this._isDocumentReady(oApi)) return;
+		if (!AscFormat.isRealNumber(nTypeOfSectionLoad) || !Asc.c_oAscSmartArtSections || !Array.isArray(Asc.c_oAscSmartArtSections[nTypeOfSectionLoad])) return;
+		const nRequestId = ++this.loadRequestId;
+		const nGeneration = oApi.documentLoadGeneration || 0;
 		this.typeOfSectionLoad = nTypeOfSectionLoad;
 		const oThis = this;
-		AscCommon.g_oBinarySmartArts.checkLoadDrawing().then(function ()
-		{
-			if (AscFormat.isRealNumber(oThis.typeOfSectionLoad)) {
-				const arrPreviewObjects = Asc.c_oAscSmartArtSections[oThis.typeOfSectionLoad].map(function (nTypeOfSmartArt) {
-					return new CSmartArtPreviewInfo(nTypeOfSmartArt, oThis.typeOfSectionLoad);
-				});
-				oThis.queue = oThis.queue.concat(arrPreviewObjects);
-				AscCommon.CActionOnTimerBase.prototype.Begin.call(oThis);
+		function isCurrent() {
+			const oCurApi = Asc.editor || window.editor;
+			return oThis.loadRequestId === nRequestId && oCurApi === oApi &&
+				(oCurApi.documentLoadGeneration || 0) === nGeneration && oThis._isDocumentReady(oCurApi);
+		}
+		AscCommon.g_oBinarySmartArts.checkLoadDrawing().then(function () {
+			const arrSection = Asc.c_oAscSmartArtSections && Asc.c_oAscSmartArtSections[nTypeOfSectionLoad];
+			if (!isCurrent() || !Array.isArray(arrSection)) return;
+			if (oThis.Start) {
+				oThis.queue = [];
+				oThis.imageBuffer = [];
+				oThis.End();
+				if (!isCurrent()) return;
 			}
+			oThis.queue = arrSection.map(function (nTypeOfSmartArt) { return new CSmartArtPreviewInfo(nTypeOfSmartArt, nTypeOfSectionLoad); });
+			oThis.imageBuffer = [];
+			AscCommon.CActionOnTimerBase.prototype.Begin.call(oThis);
+		}, function () {
+			if (oThis.loadRequestId === nRequestId) oThis.typeOfSectionLoad = null;
 		});
 	};
+
+	SmartArtPreviewDrawer.prototype.cancel = function (pendingNotifications) {
+		this.loadRequestId++;
+		this.typeOfSectionLoad = null;
+		this.queue = [];
+		this.imageBuffer = [];
+		const bWasStarted = !!this.Start;
+		this.Stop();
+		if (bWasStarted) {
+			const oThis = this;
+			const notifyEnd = function () {
+				const bPrev = oThis._isCancelling;
+				oThis._isCancelling = true;
+				try { oThis.OnEnd(); } finally { oThis._isCancelling = bPrev; }
+			};
+			if (pendingNotifications) pendingNotifications.push(notifyEnd);
+			else notifyEnd();
+		}
+	};
+
 	SmartArtPreviewDrawer.prototype.OnBegin = function () {
-		const oApi = Asc.editor || editor;
+		const oApi = Asc.editor || window.editor;
 		this.index = 0;
-		if (oApi)
-			oApi.sendEvent("asc_onBeginSmartArtPreview", this.typeOfSectionLoad);
-	}
+		if (oApi) oApi.sendEvent("asc_onBeginSmartArtPreview", this.typeOfSectionLoad);
+	};
 
 	SmartArtPreviewDrawer.prototype.OnEnd = function() {
-		const oApi = Asc.editor || editor;
+		const oApi = Asc.editor || window.editor;
 		if (oApi) oApi.sendEvent("asc_onEndSmartArtPreview");
-
 	};
 
 	SmartArtPreviewDrawer.prototype.IsContinue = function() {
@@ -730,12 +771,20 @@ ChartPreviewManager.prototype.getChartPreviews = function(chartType, arrId, bEmp
 	};
 
 	SmartArtPreviewDrawer.prototype.DoAction = function() {
-		const oApi = Asc.editor || editor;
-		oApi.isSkipAddIdToBaseObject = true;
+		const oApi = Asc.editor || window.editor;
+		if (!oApi) {
+			this.queue = [];
+			this.imageBuffer = [];
+			this.Stop();
+			return;
+		}
 		const oSmartArtPreviewInfo = this.queue.pop();
-		if (oSmartArtPreviewInfo) {
+		if (!oSmartArtPreviewInfo) return;
+		oApi.isSkipAddIdToBaseObject = true;
+		try {
 			const nTypeOfSmartArt = oSmartArtPreviewInfo.asc_getSmartArtId();
-			if (!this.cache[nTypeOfSmartArt]) {
+			if (!Object.prototype.hasOwnProperty.call(this.cache, nTypeOfSmartArt)) {
+				if (!AscCommon.g_oBinarySmartArts || !AscCommon.g_oBinarySmartArts.getDrawingInfo(nTypeOfSmartArt)) return;
 				const oContext = this.createSmartArtPreview(nTypeOfSmartArt);
 				const oPreview = new AscCommon.CStyleImage();
 				oPreview.name = nTypeOfSmartArt;
@@ -744,13 +793,14 @@ ChartPreviewManager.prototype.getChartPreviews = function(chartType, arrId, bEmp
 			}
 			oSmartArtPreviewInfo.asc_setImage(this.cache[nTypeOfSmartArt]);
 			this.imageBuffer.push(oSmartArtPreviewInfo);
+		} finally {
+			delete oApi.isSkipAddIdToBaseObject;
 		}
-		delete oApi.isSkipAddIdToBaseObject;
 	};
 
 	SmartArtPreviewDrawer.prototype.OnEndTimer = function() {
-		const oApi = Asc.editor || editor;
-		oApi.sendEvent("asc_onAddSmartArtPreview", this.imageBuffer);
+		const oApi = Asc.editor || window.editor;
+		if (oApi) oApi.sendEvent("asc_onAddSmartArtPreview", this.imageBuffer);
 		this.imageBuffer = [];
 	};
 

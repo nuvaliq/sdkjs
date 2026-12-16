@@ -123,6 +123,9 @@
       this._CoAuthoringApi.onStartCoAuthoring = function(e, isWaitAuth) {
         t.callback_OnStartCoAuthoring(e, isWaitAuth);
       };
+      this._CoAuthoringApi.onReconnectHistory = function(entered) {
+        t.callback_OnReconnectHistory(entered);
+      };
       this._CoAuthoringApi.onEndCoAuthoring = function(e) {
         t.callback_OnEndCoAuthoring(e);
       };
@@ -529,6 +532,11 @@
   CDocsCoApi.prototype.callback_OnStartCoAuthoring = function(e, isWaitAuth) {
     if (this.onStartCoAuthoring) {
       this.onStartCoAuthoring(e, isWaitAuth);
+    }
+  };
+  CDocsCoApi.prototype.callback_OnReconnectHistory = function(entered) {
+    if (this.onReconnectHistory) {
+      this.onReconnectHistory(entered);
     }
   };
   CDocsCoApi.prototype.callback_OnEndCoAuthoring = function(e) {
@@ -1615,7 +1623,7 @@
     }
   };
 
-  DocsCoApi.prototype._onAuthParticipantsChanged = function(participants) {
+  DocsCoApi.prototype._onAuthParticipantsChanged = function(participants, reconnecting) {
     this._updateEditEvidenceWriters(participants);
     this._participants = {};
     this._countEditUsers = 0;
@@ -1628,11 +1636,15 @@
         this.onAuthParticipantsChanged(this._participants, this._userId);
       }
 
+      var enteredCoAuthoring = reconnecting && !this.isCoAuthoring && 1 < this._countEditUsers && !this._isReSaveAfterAuth;
       // Send event about co-editing
       if (1 < this._countEditUsers) {
         this._onStartCoAuthoring(/*isStartEvent*/true);
       } else {
         this._onEndCoAuthoring(/*isStartEvent*/true);
+      }
+      if (reconnecting && this.onReconnectHistory) {
+        this.onReconnectHistory(enteredCoAuthoring);
       }
     }
   };
@@ -1738,7 +1750,7 @@
 
       this._onLicenseChanged(data);
       // Already authorized - update users, as users could have joined and left while connection was down
-      this._onAuthParticipantsChanged(data['participants']);
+      this._onAuthParticipantsChanged(data['participants'], true);
 
       //if (this.ownedLockBlocks && this.ownedLockBlocks.length > 0) {
       //	this._onPreviousLocks(data["locks"], this.ownedLockBlocks);

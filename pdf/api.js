@@ -108,7 +108,7 @@
 		return this.getPDFDoc();
 	};
 	PDFEditorApi.prototype.getDrawingDocument = function () {
-		return this.WordControl.m_oDrawingDocument;
+		return this.WordControl ? this.WordControl.m_oDrawingDocument : null;
 	};
 	PDFEditorApi.prototype.getDocumentRenderer = function() {
 		return this.DocumentRenderer;
@@ -681,21 +681,29 @@
 		return result;
 	};
 	PDFEditorApi.prototype.asc_createSmartArt = function (nSmartArtType, oPlaceholderObject) {
-		let oViewer	= this.getDocumentRenderer();
-		let oDoc	= this.getPDFDoc();
-
-		AscCommon.g_oBinarySmartArts.checkLoadDrawing().then(function()
-		{
-			return AscCommon.g_oBinarySmartArts.checkLoadData(nSmartArtType);
-		}).then(function()
-		{
-			let oSmartArt;
-
-			oDoc.DoAction(function() {
-				oSmartArt = oDoc.AddSmartArt(nSmartArtType, oPlaceholderObject, oViewer.currentPage);
-			}, AscDFH.historydescription_Document_AddSmartArt);
-
-			return oSmartArt;
+		const oThis = this;
+		function captureTarget() {
+			const oViewer = oThis.getDocumentRenderer();
+			const oDoc = oThis.getPDFDoc();
+			if (!oDoc || !oViewer || !oViewer.pagesInfo || !Array.isArray(oViewer.pagesInfo.pages)) return null;
+			if (oThis.isPdfViewer || !oDoc.CanEdit || !oDoc.CanEdit()) return null;
+			if (oDoc.CollaborativeEditing && oDoc.CollaborativeEditing.Get_GlobalLock && oDoc.CollaborativeEditing.Get_GlobalLock()) return null;
+			const nPage = oViewer.currentPage;
+			if (typeof nPage !== 'number' || nPage < 0 || nPage >= oViewer.pagesInfo.pages.length) return null;
+			const oPageInfo = oDoc.GetPageInfo ? oDoc.GetPageInfo(nPage) : null;
+			if (!oPageInfo || (typeof oPageInfo.IsDeleteLock === 'function' && oPageInfo.IsDeleteLock())) return null;
+			return {doc: oDoc, viewer: oViewer, page: nPage, pageInfo: oPageInfo};
+		}
+		const oInitial = captureTarget();
+		this._loadSmartArtForInsert(nSmartArtType, {
+			placeholder: oPlaceholderObject,
+			isTargetValid: function () {
+				const oCur = oInitial && captureTarget();
+				return !!oCur && oCur.doc === oInitial.doc && oCur.viewer === oInitial.viewer && oCur.page === oInitial.page && oCur.pageInfo === oInitial.pageInfo;
+			},
+			applyInsert: function () {
+				oInitial.doc.DoAction(function () { oInitial.doc.AddSmartArt(nSmartArtType, oPlaceholderObject, oInitial.page); }, AscDFH.historydescription_Document_AddSmartArt);
+			}
 		});
 	};
 	PDFEditorApi.prototype.asc_undoAllChanges = function() {};
