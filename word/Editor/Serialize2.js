@@ -6200,28 +6200,6 @@ function BinaryDocumentTableWriter(memory, doc, oMapCommentId, oNumIdMap, copyPa
 				this.memory.WriteByte(c_oSerPropLenType.Variable);
 				this.bs.WriteItemWithLength(function(){oThis.WriteDocPr(img.docPr, img);});
 			}
-			if(null != img.GraphicObj.chart)
-			{
-				if(img.GraphicObj.isChartEx())
-				{
-					this.memory.WriteByte(c_oSerImageType2.ChartEx);
-					this.memory.WriteByte(c_oSerPropLenType.Variable);
-
-					var oBinaryChartWriter = new AscCommon.BinaryChartWriter(this.memory);
-					this.bs.WriteItemWithLength(function () { oBinaryChartWriter.WriteCT_ChartExSpace(img.GraphicObj);});
-				}
-				else
-				{
-					this.memory.WriteByte(c_oSerImageType2.Chart2);
-					this.memory.WriteByte(c_oSerPropLenType.Variable);
-
-					var oBinaryChartWriter = new AscCommon.BinaryChartWriter(this.memory);
-					this.bs.WriteItemWithLength(function () { oBinaryChartWriter.WriteCT_ChartSpace(img.GraphicObj); });
-				}
-
-			} else {
-				this.WriteGraphicObj(img.GraphicObj);
-			}
 		}
 		else
 		{
@@ -6354,15 +6332,21 @@ function BinaryDocumentTableWriter(memory, doc, oMapCommentId, oNumIdMap, copyPa
 				this.memory.WriteByte(c_oSerPropLenType.Variable);
 				this.bs.WriteItemWithLength(function(){oThis.WriteDocPr(img.docPr, img);});
 			}
-			if(null != img.GraphicObj.chart)
-			{
-				this.memory.WriteByte(c_oSerImageType2.Chart2);
-				this.memory.WriteByte(c_oSerPropLenType.Variable);
-				var oBinaryChartWriter = new AscCommon.BinaryChartWriter(this.memory);
-				this.bs.WriteItemWithLength(function () { oBinaryChartWriter.WriteCT_ChartSpace(img.GraphicObj); });
-			} else {
-				this.WriteGraphicObj(img.GraphicObj);
-			}
+		}
+		if(null != img.GraphicObj.chart)
+		{
+			const isChartEx = img.GraphicObj.isChartEx();
+			this.memory.WriteByte(isChartEx ? c_oSerImageType2.ChartEx : c_oSerImageType2.Chart2);
+			this.memory.WriteByte(c_oSerPropLenType.Variable);
+			const writer = new AscCommon.BinaryChartWriter(this.memory);
+			this.bs.WriteItemWithLength(function () {
+				if (isChartEx)
+					writer.WriteCT_ChartExSpace(img.GraphicObj);
+				else
+					writer.WriteCT_ChartSpace(img.GraphicObj);
+			});
+		} else {
+			this.WriteGraphicObj(img.GraphicObj);
 		}
 		if(this.saveParams && this.saveParams.bMailMergeHtml)
 		{

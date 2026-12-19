@@ -534,3 +534,121 @@ test('undo of a legacy edit restores a missing modification date', () => {
 	legacy.Undo();
 	assertSavedReply(env, parent.GetReply(0), 'reply text', stamp, undefined);
 });
+
+function annotationWithoutContents(name, extra = {}) {
+	const json = annotation(name, extra);
+	delete json.Contents;
+	return json;
+}
+
+for (const [label, contents] of [['absent', undefined], ['null', null]]) {
+	test('opens replies to a note with ' + label + ' contents and keeps reading later annotations', () => {
+		const {doc, viewer} = createEnvironment();
+		const parent = annotationWithoutContents('parent');
+		if (contents === null)
+			parent.Contents = null;
+		const roots = doc.importAnnotations([
+			parent,
+			annotation('first', {RefTo: 1, AP: {i: 2}}),
+			annotation('second', {RefTo: 1, AP: {i: 3}}),
+			annotation('trailing', {AP: {i: 4}})
+		]);
+		assert.deepEqual(Array.from(roots, a => a.GetName()), ['parent', 'trailing']);
+		assert.deepEqual(Array.from(roots[0]._replies, a => a.GetContents()), ['first text', 'second text']);
+		assert.equal(roots[0].GetAscCommentData(), undefined);
+		assert.equal(viewer.IsOpenAnnotsInProgress, false);
+		// Unchanged objects are saved from the source file as they are.
+		assert.equal(roots[0].IsChanged(), false);
+		assert.deepEqual(Array.from(roots[0]._replies, a => a.IsChanged()), [false, false]);
+	});
+}
+
+test('a question added to a note without contents shows its imported replies', () => {
+	const {doc, viewer} = createEnvironment();
+	const [note] = doc.importAnnotations([
+		annotationWithoutContents('parent'),
+		annotation('first', {RefTo: 1, AP: {i: 2}})
+	]);
+	viewer.IsOpenAnnotsInProgress = false;
+	note.SetContents('question');
+	const card = note.GetAscCommentData();
+	assert.equal(card.asc_getText(), 'question');
+	assert.deepEqual(Array.from(card.m_aReplies, r => r.asc_getText()), ['first text']);
+});
+
+test('attaches a reply to a markup annotation without contents', () => {
+	const {AscPDF, doc} = createEnvironment();
+	const square = new AscPDF.CAnnotationBase('square', 4, [10, 20, 30, 40], doc);
+	AscPDF.ReadAnnotReplyJSON(square, annotation('reply', {RefTo: 1, AP: {i: 2}}));
+	assert.deepEqual(Array.from(square._replies, a => a.GetContents()), ['reply text']);
+	assert.equal(square.GetAscCommentData(), undefined);
+});
+
+function saveDocument(env, annots) {
+	const {context, AscPDF, doc} = env;
+	const written = [], deleted = [];
+	for (const annot of annots) {
+		for (const object of [annot, ...annot.GetReplies()])
+			object.WriteToBinary = () => written.push(object.GetName());
+	}
+	const pending = [];
+	let position = 0;
+	context.AscCommon.CMemory = function() {
+		Object.assign(this, {
+			data: new Uint8Array(0), Init() {}, GetCurPosition: () => 0, Seek(pos) { position = pos; }, Skip(n) { position += n; },
+			// A deletion command is followed by its length and the annotation index.
+			WriteByte(value) { pending.length = 0; pending.push(value); position++; },
+			WriteLong(value) {
+				if (pending[0] === context.AscCommon.CommandType.ctAnnotFieldDelete && pending.push(value) === 3)
+					deleted.push(value);
+				position += 4;
+			},
+			WriteDouble() { position += 8; }, WriteString() {}, WriteStringA() {}, WriteBuffer() {}
+		});
+	};
+	Object.assign(context.AscCommon.CommandType, {ctAnnotFieldDelete: 1, ctPageRotate: 2, ctPageClear: 3, ctWidgetsInfo: 4});
+	AscPDF.CommandType = {editPage: 0, addPage: 1, removePage: 2, movePage: 3, widgetInfo: 4, mergePages: 5, saveModeNew: 6};
+	AscPDF.TEXT_ANNOT_STATE_MODEL = AscPDF.TEXT_ANNOT_STATE_MODEL || context.AscPDF.TEXT_ANNOT_STATE_MODEL;
+	Object.assign(doc, {
+		annots, widgets: [], mergedPagesData: [], BlurActiveObject() {}, RecalculateAll() {},
+		HasAppliedRedact: () => false, GetCalculateInfo: () => ({ids: []})
+	});
+	const source = env.sourceAnnots;
+	const page = {
+		getPDFDoc: () => doc, getPageRotate: () => 0, scheduledRepaintTimer: 1,
+		InitDocRenderer(memory) { memory.docRenderer = {}; return memory.docRenderer; },
+		pagesInfo: {pages: [{annots, fields: [], drawings: []}]},
+		file: {
+			nativeFile: {getAnnotationsInfo: () => source, getInteractiveFormsInfo: () => ({})},
+			pages: [{originIndex: 0, Rotate: 0, originRotate: 0, isRecognized: false}], originalPagesCount: 1
+		}
+	};
+	const save = vm.runInContext('(' + functionSource(read('pdf/src/viewer.js'), 'CHtmlPage.prototype.Save =') + ')', context);
+	save.call(page);
+	return {written, deleted};
+}
+
+test('saving after an edit of another annotation keeps replies to a note without contents as in the source', () => {
+	const env = createEnvironment();
+	env.sourceAnnots = [
+		annotationWithoutContents('parent', {AP: {i: 1, have: true}}),
+		annotation('first', {RefTo: 1, AP: {i: 2, have: true}}),
+		annotation('second', {RefTo: 1, AP: {i: 3, have: true}}),
+		annotation('square', {type: 4, AP: {i: 4, have: true}})
+	];
+	const roots = env.doc.importAnnotations(env.sourceAnnots.slice(0, 3));
+	const square = new env.AscPDF.CAnnotationBase('square', 4, [10, 20, 30, 40], env.doc);
+	square.SetApIdx(4);
+	square.SetDrawFromStream(true);
+	roots.push(square);
+	env.viewer.IsOpenAnnotsInProgress = false;
+	const unchanged = saveDocument(env, roots);
+	assert.deepEqual(unchanged.written, ['parent']);
+	assert.deepEqual(unchanged.deleted, []);
+	square.SetContents('edited');
+	square._wasChanged = true;
+	const {written, deleted} = saveDocument(env, roots);
+	// Notes are always rewritten; their replies are kept from the source file.
+	assert.deepEqual(written, ['parent', 'square']);
+	assert.deepEqual(deleted, []);
+});

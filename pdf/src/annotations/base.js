@@ -234,6 +234,10 @@
 		AscCommon.History.Add(new CChangesPDFAnnotReply(this, nPos, [oReplyAnnot], true));
 
 		let oAscCommData = this.GetAscCommentData();
+		// An annotation without its own text has no comment card to update.
+		if (!oAscCommData)
+			return;
+
         let oCommentData = new AscCommon.CCommentData();
 		oCommentData.Read_FromAscCommentData(oAscCommData);
 
