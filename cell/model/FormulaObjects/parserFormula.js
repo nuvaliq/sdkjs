@@ -11339,16 +11339,33 @@ function parserFormula( formula, parent, _ws ) {
 				if (!oTableArrayArg || !oTableArrayArg.clone) {
 					continue;
 				}
+				// An index without a value before calculation, such as a name, keeps the whole table as a dependency.
+				if (!oIndexNumValue.tocNumber) {
+					continue;
+				}
 				oTableArrayArg = oTableArrayArg.clone();
 				const oNumber = oIndexNumValue.tocNumber();
-				if (oNumber.type === cElementType.error) {
+				// An array index may pick several columns or rows, so the whole table stays a dependency.
+				if (oNumber.type !== cElementType.number) {
 					continue;
 				}
 				const nIndexNumValue = oNumber.toNumber() - 1;
+				// A named table has no range here and stays in aRefElements as the name itself, so the whole named range
+				// is kept as a dependency. A multi-sheet area has no single range to narrow.
+				const oTableArrayArgRange = oTableArrayArg.getRange && oTableArrayArg.getRange();
+				if (!oTableArrayArgRange) {
+					continue;
+				}
 				const nIndexTableArray = aRefElements.findIndex(function (oElem) {
-					return oElem.getRange().getBBox0().isEqualAll(oTableArrayArg.getRange().getBBox0());
+					const oElemRange = oElem.getRange && oElem.getRange();
+					return oElemRange && oElemRange.worksheet === oTableArrayArgRange.worksheet &&
+						oElemRange.getBBox0().isEqualAll(oTableArrayArgRange.getBBox0());
 				});
-				const oTableArrayRange = oTableArrayArg.getRange().clone();
+				// On recheck a calculated named table has no matching element, and the name keeps the whole range.
+				if (nIndexTableArray === -1) {
+					continue;
+				}
+				const oTableArrayRange = oTableArrayArgRange.clone();
 				const oTableArrayBbox = oTableArrayRange.getBBox0();
 				// Updating Range according index_num value
 				if (oOutStackElem.name === 'VLOOKUP' && nIndexNumValue >= 0) {

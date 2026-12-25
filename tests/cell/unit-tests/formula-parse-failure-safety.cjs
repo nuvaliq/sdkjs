@@ -43,6 +43,7 @@ for (const file of [
 	"cell/model/FormulaObjects/parserFormula.js",
 	"cell/model/FormulaObjects/mathematicFunctions.js",
 	"cell/model/FormulaObjects/logicalFunctions.js",
+	"cell/model/FormulaObjects/lookupandreferenceFunctions.js",
 	"cell/model/FormulaObjects/textanddataFunctions.js",
 	"cell/model/Serialize.js",
 	"cell/model/ConditionalFormatting.js"
@@ -52,7 +53,7 @@ for (const file of [
 
 const excel = sdk.AscCommonExcel;
 const errors = sdk.Asc.c_oAscError.ID;
-for (const name of ["ROUND", "SUM", "IF", "IMPORTRANGE", "RAND"]) {
+for (const name of ["ROUND", "SUM", "IF", "IMPORTRANGE", "RAND", "VLOOKUP", "HLOOKUP"]) {
 	const fn = Object.values(excel.cFormulaFunctionGroup).flat().find(fn => fn.prototype.name === name);
 	assert.ok(fn, name);
 	excel.addNewFunction(fn);
@@ -69,6 +70,196 @@ function sheet(workbook = {}) {
 
 function formula(text, ws = sheet()) {
 	return new excel.parserFormula(text, null, ws);
+}
+
+function lookupSheet() {
+	const names = new Map();
+	const ws = sheet({
+		getDefinesNames: name => names.get(name.toUpperCase()),
+		getWorksheetByName: () => ws
+	});
+	ws.getName = () => "Sheet1";
+	ws.getRange2 = address => ({
+		worksheet: ws,
+		bbox: excel.g_oRangeCache.getAscRange(address).clone(),
+		getBBox0() { return this.bbox; },
+		clone() { return ws.getRange2(address); }
+	});
+	for (const [name, ref] of [["PRICES", "$A$1:$B$5"], ["KEY", "$D$1"], ["FIXED", "42"]]) {
+		const parsedRef = formula(ref, ws);
+		assert.ok(parsedRef.parse(), ref);
+		names.set(name, {name, ref, parsedRef});
+	}
+	return ws;
+}
+
+for (const [fn, resultRange] of [["VLOOKUP", "$B$1:$B$5"], ["HLOOKUP", "$A$2:$B$2"]]) {
+	for (const optionalArg of ["", ",FALSE"]) {
+		const lookup = (key, table) => fn + "(" + key + "," + table + ",2" + optionalArg + ")";
+		test(lookup("D1", "Prices") + " preserves the named dependency during cycle checks", () => {
+			const ws = lookupSheet();
+			for (const [table, expected] of [
+				["Prices", "$A$1:$B$5"], ["Sheet1!Prices", "$A$1:$B$5"], ["Missing", "#NAME?"], ["Fixed", "42"]
+			]) {
+				const source = lookup("D1", table);
+				const parsed = formula(source, ws);
+				assert.ok(parsed.parse(), source);
+				const refs = parsed.getRefElements();
+				assert.equal(refs.length, 2, source);
+				assert.equal(refs[0].getRange().getBBox0().getName(), "D1");
+				assert.equal(refs[1].toRef().toString(), expected, source);
+			}
+		});
+		test(lookup("Key", "A1:B5") + " checks the result range even with a named key", () => {
+			const ws = lookupSheet();
+			for (const key of ["D1", "Key"]) {
+				const source = lookup(key, "A1:B5");
+				const parsed = formula(source, ws);
+				assert.ok(parsed.parse(), source);
+				const refs = parsed.getRefElements();
+				assert.equal(refs.length, 2, source);
+				assert.equal(refs[0].value.toUpperCase(), key.toUpperCase());
+				assert.equal(refs[1].bbox.getName(), resultRange);
+			}
+		});
+	}
+}
+
+function lookupBook() {
+	const workbook = {asyncFormulasManager: {getPromiseByIndex: () => undefined}};
+	const names = new Map();
+	const sheets = ["Sheet1", "PricesSheet"].map((title, index) => {
+		const ws = {workbook, getId: () => index, getIndex: () => index, getName: () => title};
+		ws.getRange2 = address => ({
+			worksheet: ws,
+			bbox: excel.g_oRangeCache.getAscRange(address).clone(),
+			getBBox0() { return this.bbox; },
+			clone() { return ws.getRange2(this.bbox.getName()); }
+		});
+		return ws;
+	});
+	Object.assign(workbook, {
+		getWorksheet: index => sheets[index],
+		getWorksheetByName: title => sheets.find(ws => ws.getName().toUpperCase() === String(title).toUpperCase()),
+		getDefinesNames: name => names.get(name.toUpperCase())
+	});
+	for (const [name, ref] of [
+		["LOCAL", "Sheet1!$A$1:$B$2"],
+		["OTHER", "PricesSheet!$A$1:$B$2"],
+		["MULTI", "Sheet1:PricesSheet!$A$1:$B$2"],
+		["KEY", "Sheet1!$D$1"]
+	]) {
+		const parsedRef = formula(ref, sheets[0]);
+		assert.ok(parsedRef.parse(), ref);
+		names.set(name, {name, ref, parsedRef});
+	}
+	return sheets[0];
+}
+
+function describeRefs(source) {
+	const parsed = formula(source, lookupBook());
+	assert.ok(parsed.parse(), source);
+	return withRangeFromBBox(() => refNames(parsed.getRefElements()));
+}
+
+function refNames(elements) {
+	return Array.from(elements, elem => {
+		const ref = elem.toRef ? elem.toRef() : elem;
+		const range = ref.getRange && ref.getRange();
+		return range ? range.worksheet.getName() + "!" + range.getBBox0().getName() : ref.toString();
+	});
+}
+
+// Narrowing builds ranges through Range.createFromBBox, which the test environment lacks.
+function withRangeFromBBox(callback) {
+	const previousRange = excel.Range;
+	const previousCreateFromBBox = previousRange && previousRange.prototype.createFromBBox;
+	excel.Range = previousRange || function () {};
+	excel.Range.prototype.createFromBBox = previousCreateFromBBox || ((ws, bbox) => ws.getRange2(bbox.getName()));
+	try {
+		return callback();
+	} finally {
+		if (previousRange) {
+			previousRange.prototype.createFromBBox = previousCreateFromBBox;
+		} else {
+			delete excel.Range;
+		}
+	}
+}
+
+for (const [fn, resultRange] of [["VLOOKUP", "$B$1:$B$2"], ["HLOOKUP", "$A$2:$B$2"]]) {
+	for (const optionalArg of ["", ",FALSE"]) {
+		const lookup = (key, table) => fn + "(" + key + "," + table + ",2" + optionalArg + ")";
+		test(lookup("D1", "<name>") + " keeps the whole named table on any sheet", () => {
+			assert.deepEqual(describeRefs(lookup("D1", "Local")), ["Sheet1!D1", "Sheet1!$A$1:$B$2"]);
+			assert.deepEqual(describeRefs(lookup("D1", "Sheet1!Local")), ["Sheet1!D1", "Sheet1!$A$1:$B$2"]);
+			assert.deepEqual(describeRefs(lookup("D1", "Other")), ["Sheet1!D1", "PricesSheet!$A$1:$B$2"]);
+			assert.deepEqual(describeRefs(lookup("D1", "Multi")), ["Sheet1!D1", "Sheet1:PricesSheet!$A$1:$B$2"]);
+		});
+		test(lookup("D1", "<name>") + " leaves other references with the same address intact", () => {
+			for (const table of ["Local", "Other"]) {
+				const source = "SUM($A$1:$B$2)+" + lookup("D1", table);
+				assert.equal(describeRefs(source)[0], "Sheet1!$A$1:$B$2", source);
+			}
+		});
+		test(lookup("D1", "<multi-sheet range>") + " does not interrupt cycle checks", () => {
+			assert.deepEqual(describeRefs(lookup("D1", "Sheet1:PricesSheet!$A$1:$B$2")),
+				["Sheet1!D1", "Sheet1:PricesSheet!$A$1:$B$2"]);
+		});
+		test(lookup("Key", "$A$1:$B$2") + " still narrows a direct table", () => {
+			assert.deepEqual(describeRefs(lookup("Key", "$A$1:$B$2")), ["Sheet1!$D$1", "Sheet1!" + resultRange]);
+		});
+		test(fn + "(D1,<table>,Key" + optionalArg + ") keeps the table when the index is a name", () => {
+			assert.deepEqual(describeRefs(fn + "(D1,Local,Key" + optionalArg + ")"),
+				["Sheet1!D1", "Sheet1!$A$1:$B$2", "Sheet1!$D$1"]);
+			assert.deepEqual(describeRefs(fn + "(D1,$A$1:$B$2,Key" + optionalArg + ")"),
+				["Sheet1!D1", "Sheet1!$A$1:$B$2", "Sheet1!$D$1"]);
+		});
+		test(fn + "(D1,<table>,<array>" + optionalArg + ") keeps the whole table", () => {
+			for (const index of ["{2}", "{1,2}", "{1;2}"]) {
+				for (const [table, tableDependency] of [["Local", "Sheet1!$A$1:$B$2"], ["$A$1:$B$2", "Sheet1!$A$1:$B$2"]]) {
+					const source = fn + "(D1," + table + "," + index + optionalArg + ")";
+					assert.deepEqual(describeRefs(source), ["Sheet1!D1", tableDependency], source);
+				}
+			}
+		});
+		test(fn + "(D1,<table>,1+{1}" + optionalArg + ") keeps the whole table on recheck", () => {
+			const index = new excel.cArray();
+			index.fillFromArray([[new excel.cNumber(2)]]);
+			const source = fn + "(D1,$A$1:$B$2,1+{1}" + optionalArg + ")";
+			const refs = describeRefsOnRecheck(source, 0, "$A$1:$B$2", index);
+			assert.ok(refs.includes("Sheet1!$A$1:$B$2"), source + ": " + refs.join(", "));
+		});
+		test(fn + "(D1,<table>,1+1" + optionalArg + ") keeps references from another sheet on recheck", () => {
+			for (const [table, sheetIndex, tableDependency] of [
+				["Other", 1, "PricesSheet!$A$1:$B$2"],
+				["PricesSheet!$A$1:$B$2", 1, "PricesSheet!" + resultRange],
+				["Local", 0, "Sheet1!$A$1:$B$2"]
+			]) {
+				const source = "SUM($A$1:$B$2)+" + fn + "(D1," + table + ",1+1" + optionalArg + ")";
+				const refs = describeRefsOnRecheck(source, sheetIndex, "$A$1:$B$2");
+				assert.ok(refs.includes("Sheet1!$A$1:$B$2"), source + ": " + refs.join(", "));
+				assert.ok(refs.includes(tableDependency), source + ": " + refs.join(", "));
+			}
+		});
+	}
+}
+
+function describeRefsOnRecheck(source, sheetIndex, address, indexValue) {
+	const ws = lookupBook();
+	const parsed = formula(source, ws);
+	assert.ok(parsed.parse(), source);
+	const recursion = excel.g_cCalcRecursion;
+	try {
+		recursion.setRecheckFormula(true);
+		recursion.addCalculatedArgument("table_array", new excel.cArea3D(address, ws.workbook.getWorksheet(sheetIndex)));
+		recursion.addCalculatedArgument("index_num", indexValue || new excel.cNumber(2));
+		return withRangeFromBBox(() => refNames(parsed.getRefElements()));
+	} finally {
+		recursion.resetRecheckFormula();
+		recursion.clearCalculatedArguments();
+		recursion.clearRecheckingFormulaData();
+	}
 }
 
 function assertUnparsed(parsed, text) {

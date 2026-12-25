@@ -1577,7 +1577,14 @@
     AscDFH.changesFactory[AscDFH.historyitem_AreaChart_SetGrouping] = window['AscDFH'].CChangesDrawingsLong;
     AscDFH.changesFactory[AscDFH.historyitem_AreaSeries_SetIdx] = window['AscDFH'].CChangesDrawingsLong;
     AscDFH.changesFactory[AscDFH.historyitem_AreaSeries_SetOrder] = window['AscDFH'].CChangesDrawingsLong;
-    AscDFH.changesFactory[AscDFH.historyitem_CatAxSetAxId] = window['AscDFH'].CChangesDrawingsLong;
+    // Axis ids are whole numbers and may come from a file as negative values, so they are stored without rounding
+    function CChangesDrawingsAxisId(Class, Type, OldPr, NewPr) {
+        this.Type = Type;
+        AscDFH.CChangesBaseLongProperty.call(this, Class, AscFormat.isRealNumber(OldPr) ? OldPr : undefined, AscFormat.isRealNumber(NewPr) ? NewPr : undefined);
+    }
+    CChangesDrawingsAxisId.prototype = Object.create(AscDFH.CChangesDrawingsLong.prototype);
+    CChangesDrawingsAxisId.prototype.constructor = CChangesDrawingsAxisId;
+    AscDFH.changesFactory[AscDFH.historyitem_CatAxSetAxId] = CChangesDrawingsAxisId;
     AscDFH.changesFactory[AscDFH.historyitem_CatAxSetAxPos] = window['AscDFH'].CChangesDrawingsLong;
     AscDFH.changesFactory[AscDFH.historyitem_CatAxSetCrosses] = window['AscDFH'].CChangesDrawingsLong;
     AscDFH.changesFactory[AscDFH.historyitem_CatAxSetLblAlgn] = window['AscDFH'].CChangesDrawingsLong;
@@ -3941,6 +3948,7 @@
         if(this.yVal) {
             this.yVal.updateWithHistory(displayEmptyCellsAs, displayHidden, this);
         }
+        const bValuesHidden = this.isValuesHidden();
         if(this.cat) {
             this.cat.updateWithHistory(this);
         }
@@ -3953,6 +3961,46 @@
         for(let nIdx = 0; nIdx < this.errBars.length; ++nIdx) {
             this.errBars[nIdx].updateWithHistory();
         }
+        if(this.hasNumberRefWithoutFormula()) {
+            // Linked categories and error bars can change isHidden.
+            // Restore the visibility determined by the series values.
+            this.isHidden = bValuesHidden;
+        }
+    };
+    CSeriesBase.prototype.isValuesHidden = function() {
+        const oValues = this.val || this.yVal;
+        if(!oValues) {
+            return true;
+        }
+        if(oValues.numRef) {
+            if(oValues.numRef.hasFormula()) {
+                return this.isHidden === true || !(oValues.numRef.numCache && oValues.numRef.numCache.hasDrawablePoints());
+            }
+            return !(oValues.numRef.numCache && oValues.numRef.numCache.hasDrawablePoints());
+        }
+        if(oValues.numLit) {
+            return !oValues.numLit.hasDrawablePoints();
+        }
+        return true;
+    };
+    CSeriesBase.prototype.hasNumberRefWithoutFormula = function() {
+        const aRefs = [];
+        const aSources = [this.val, this.yVal, this.cat, this.xVal];
+        for(let nIdx = 0; nIdx < aSources.length; ++nIdx) {
+            if(aSources[nIdx]) {
+                aRefs.push(aSources[nIdx].numRef);
+            }
+        }
+        for(let nIdx = 0; nIdx < this.errBars.length; ++nIdx) {
+            const oErrBars = this.errBars[nIdx];
+            aRefs.push(oErrBars.plus && oErrBars.plus.numRef, oErrBars.minus && oErrBars.minus.numRef);
+        }
+        for(let nIdx = 0; nIdx < aRefs.length; ++nIdx) {
+            if(aRefs[nIdx] && !aRefs[nIdx].hasFormula()) {
+                return true;
+            }
+        }
+        return false;
     };
     CSeriesBase.prototype.Refresh_RecalcData = function(oData) {
         this.onChartUpdateType();
@@ -5389,7 +5437,8 @@
         var len = this.axId.length;
         for(i = 0; i < len; i++) {
             var oAxis = this.axId[i].createDuplicate();
-            oAxis.setAxId(++AscFormat.Ax_Counter.GLOBAL_AX_ID_COUNTER);
+            // ChartEx series refer to axes by id, so a ChartEx copy keeps the original ids
+            oAxis.setAxId(this.isChartEx() ? this.axId[i].axId : ++AscFormat.Ax_Counter.GLOBAL_AX_ID_COUNTER);
             oCopy.addAxis(oAxis);
         }
         var cur_chart, cur_axis;
@@ -8247,7 +8296,7 @@
         }
     };
     CAxisBase.prototype.setAxId = function(pr) {
-        AscCommon.History.CanAddChanges() && AscCommon.History.Add(new CChangesDrawingsLong(this, AscDFH.historyitem_CatAxSetAxId, this.axId, pr));
+        AscCommon.History.CanAddChanges() && AscCommon.History.Add(new CChangesDrawingsAxisId(this, AscDFH.historyitem_CatAxSetAxId, this.axId, pr));
         this.internalSetAxId(pr);
     };
     CAxisBase.prototype.setScaling = function(pr) {
@@ -12088,6 +12137,9 @@
     CChartRefBase.prototype.getFormula = function() {
         return "=" + this.f;
     };
+    CChartRefBase.prototype.hasFormula = function() {
+        return typeof this.f === "string" && this.f.length > 0;
+    };
     CChartRefBase.prototype.getParsedRefs = function() {
         return AscFormat.fParseChartFormula(this.f);
     };
@@ -12263,11 +12315,33 @@
 				}
 			}
 		}
+		if (!this.hasFormula()) {
+			// Without a formula the cached points are the only data, so they stay as they are.
+			// A cache without points has nothing to keep, so it is reset as before:
+			// a stale count would reserve empty positions and a stale format would reach the axis.
+			if (this.numCache.pts.length === 0) {
+				if (this.numCache.ptCount !== 0) {
+					this.numCache.setPtCount(0);
+				}
+				if (this.numCache.formatCode !== "General") {
+					this.numCache.setFormatCode("General");
+				}
+			}
+			// Only the series values decide whether the series is drawn.
+			if (oSeries && this.parent && (oSeries.val === this.parent || oSeries.yVal === this.parent)) {
+				oSeries.isHidden = !this.numCache.hasDrawablePoints();
+			}
+			this.onUpdateCache();
+			return;
+		}
 		if (oSeries) {
 			oSeries.isHidden = true;
 		}
 		this.numCache.updateWithHistory(this.f, displayEmptyCellsAs, displayHidden, oSeries);
 		this.onUpdateCache();
+	};
+	CNumRef.prototype.hasFormula = function () {
+		return typeof this.f === "string" && this.f.length > 0;
 	};
     CNumRef.prototype.getValuesCount = function() {
         if(!this.numCache) {
@@ -12337,8 +12411,11 @@
 	CStrRef.prototype.updateCacheWithHistory = function () {
 		if (!this.strCache) {
 			this.setStrCache(new CStrCache());
+			this.strCache.update(this.f);
+		} else if (this.hasFormula()) {
+			// Without a formula the cached points are the only source of the labels.
+			this.strCache.update(this.f);
 		}
-		this.strCache.update(this.f);
 		this.onUpdateCache();
 	};
     CStrRef.prototype.getText = function(bNoUpdate) {
@@ -12535,6 +12612,9 @@
         AscCommon.History.CanAddChanges() && AscCommon.History.Add(new CChangesDrawingsLong(this, AscDFH.historyitem_NumLit_SetPtCount, this.ptCount, pr));
         this.ptCount = pr;
     };
+	CNumLit.prototype.hasDrawablePoints = function () {
+		return this.pts.length > 0 && this.getPtCount() > 0;
+	};
     CNumLit.prototype.removeAllPts = function() {
         var start_idx = this.pts.length - 1;
         for(var i = start_idx; i > -1; --i) {
@@ -12560,8 +12640,6 @@
 	}
 	CNumLit.prototype.updateWithHistory = function (sFormula, displayEmptyCellsAs, displayHidden, ser) {
 		if (!(typeof sFormula === "string" && sFormula.length > 0)) {
-			this.setPtCount(0);
-			this.setFormatCode("General");
 			return;
 		}
 		var aParsedRef = AscFormat.fParseChartFormula(sFormula);
@@ -15676,7 +15754,8 @@
 	};
 	CCat.prototype.updateWithHistory = function (oSeries) {
 		this.calculatedRef = null;
-		if (this.numRef || this.strRef || this.multiLvlStrRef) {
+		var oRef = this.numRef || this.strRef || this.multiLvlStrRef;
+		if (oRef && oRef.hasFormula()) {
 			var sFormula = this.getFormula();
 			if (typeof sFormula === "string" && sFormula.length > 0) {
 				var oTestCat = new CCat();

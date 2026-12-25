@@ -627,7 +627,12 @@
                     rotatedContext.save();
                     rotatedContext.translate(rotatedCanvas.width / 2 >> 0, rotatedCanvas.height / 2 >> 0);
                     rotatedContext.rotate(angle * Math.PI / 180);
-                    rotatedContext.drawImage(oImage, -oImage.width / 2 >> 0, -oImage.height / 2 >> 0);
+                    // The page image may be smaller than requested: stretch it to the requested size. On phones it is
+                    // bounded only by the canvas side and keeps its own size.
+                    const isPhone = !!this.viewer.file.maxCanvasSize;
+                    const imageWidth = (!isPhone && oImage.requestWidth) || oImage.width;
+                    const imageHeight = (!isPhone && oImage.requestHeight) || oImage.height;
+                    rotatedContext.drawImage(oImage, -imageWidth / 2 >> 0, -imageHeight / 2 >> 0, imageWidth, imageHeight);
                     rotatedContext.restore();
 
                     rotatedCanvas.requestWidth = rotatedCanvas.width;

@@ -542,6 +542,24 @@ var c_oSerRunType = {
 	noteRefText: 35,
 	pptxDrawingAlternative: 0x99
 };
+/**
+ * The converter tags the next drawing after any ChartEx as a fallback, even when that drawing
+ * is an independent object in another paragraph. In the converter output a real fallback follows
+ * its own drawing in the same run, so a tagged drawing without a drawing record right before it
+ * is read as a regular drawing.
+ * @param {number} type - type of the current run content record
+ * @param {?number} prevType - type of the previous record of the same run, null at the run start
+ * @returns {number}
+ */
+function getRunContentReadType(type, prevType)
+{
+	if (c_oSerRunType.pptxDrawingAlternative === type
+		&& c_oSerRunType.pptxDrawing !== prevType
+		&& c_oSerRunType.pptxDrawingAlternative !== prevType)
+		return c_oSerRunType.pptxDrawing;
+
+	return type;
+}
 var c_oSerImageType = {
     MediaId:0,
     Type:1,
@@ -12064,8 +12082,21 @@ function Binary_DocumentTableReader(doc, oReadResult, openParams, stream, curNot
         }
         else if (c_oSerRunType.Content === type)
         {
+			// Text of a shape keeps the previous reading: after a save the converter duplicates
+			// a text box with a chart into its VML copy, and the first drawing inside that copy is tagged too.
+			let inShape = null;
+			let prevType = null;
             res = this.bcr.Read1(length, function(t, l){
-                return oThis.ReadRunContent(t, l, run);
+				let readType = getRunContentReadType(t, prevType);
+				if (readType !== t)
+				{
+					if (null === inShape)
+						inShape = !!(oThis.Document && oThis.Document.Is_DrawingShape && oThis.Document.Is_DrawingShape());
+					if (inShape)
+						readType = t;
+				}
+				prevType = t;
+                return oThis.ReadRunContent(readType, l, run);
             });
         }
         else

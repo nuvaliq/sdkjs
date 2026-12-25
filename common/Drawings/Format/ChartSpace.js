@@ -2451,9 +2451,9 @@ function(window, undefined) {
 		{
 			let bEqualData = true;
 			const oCache = oRef.numCache ? oRef.numCache : (oRef.strCache ? oRef.strCache : null);
-			if (oCache)
+			if (oCache && typeof oRef.f === "string" && oRef.f.length > 0)
 			{
-				let sFormula = oRef.f + "";
+				let sFormula = oRef.f;
 				const arrParsedRef = AscFormat.fParseChartFormula(sFormula);
 				if (!Array.isArray(arrParsedRef) || arrParsedRef.length === 0)
 				{

@@ -3788,10 +3788,15 @@
 						page.createdInStretchMode = true;
 				}
 
+				// Above the page raster bound the page image is smaller than the size it was requested in, so markups
+				// are read in that size, as on the annotation layer. The phone canvas side keeps the image size.
+				let markupWidth = this.file.maxCanvasSize ? 0 : page.Image.requestWidth;
+				let markupHeight = this.file.maxCanvasSize ? 0 : page.Image.requestHeight;
+
 				if (bRedrawAnnotsOnMainLayer) {
 					let ctx = page.Image.getContext("2d");
 					this._drawDrawingsOnCtx(i, ctx);
-					this._drawMarkupAnnotsOnCtx(i, ctx);
+					this._drawMarkupAnnotsOnCtx(i, ctx, markupWidth, markupHeight);
 					oImageToDraw = page.Image;
 				}
 				
@@ -3828,7 +3833,7 @@
 							tmpPageCtx.drawImage(page.Image, 0, 0);
 		
 							this._drawDrawingsOnCtx(i, tmpPageCtx);
-							this._drawMarkupAnnotsOnCtx(i, tmpPageCtx);
+							this._drawMarkupAnnotsOnCtx(i, tmpPageCtx, markupWidth, markupHeight);
 
 							pageInfo.needRedrawDrawings = false;
 							pageInfo.needRedrawMarkups = false;
@@ -4841,7 +4846,7 @@
 				oContent.RecalculateCurPos();
 		}
 	};
-	CHtmlPage.prototype._drawMarkupAnnotsOnCtx = function(nPage, ctx)
+	CHtmlPage.prototype._drawMarkupAnnotsOnCtx = function(nPage, ctx, appearanceWidth, appearanceHeight)
 	{
         let aAnnots = this.pagesInfo.pages[nPage].annots.filter(function(annot) {
 			return annot.IsTextMarkup();
@@ -4857,13 +4862,34 @@
 		let widthPx		= ctx.canvas.width;
 		let heightPx	= ctx.canvas.height;
 		
+		const pageWidth = this.file.getPageWidth(nPage);
+		const pageHeight = this.file.getPageHeight(nPage);
 		let oGraphicsPDF = new AscPDF.CPDFGraphics();
-		oGraphicsPDF.Init(ctx, widthPx, heightPx, this.file.getPageWidth(nPage) , this.file.getPageHeight(nPage));
+		oGraphicsPDF.Init(ctx, widthPx, heightPx, pageWidth, pageHeight);
 		oGraphicsPDF.SetCurPage(nPage);
+
+		// The engine returns all appearances in one batch. Share its size with the annotation
+		// layer and scale the result after rounding the origin and applying the pixel padding.
+		let streamGraphics;
+		if (appearanceWidth && appearanceHeight && (appearanceWidth !== widthPx || appearanceHeight !== heightPx)) {
+			streamGraphics = new AscPDF.CPDFGraphics();
+			streamGraphics.Init(ctx, appearanceWidth, appearanceHeight, pageWidth, pageHeight);
+			streamGraphics.SetCurPage(nPage);
+		}
 
 		aAnnots.forEach(function(annot) {
 			if (false == annot.IsNeedDrawFromStream()) {
 				annot.Draw(oGraphicsPDF);
+			}
+			else if (streamGraphics) {
+				ctx.save();
+				try {
+					ctx.scale(widthPx / appearanceWidth, heightPx / appearanceHeight);
+					annot.DrawFromStream(streamGraphics);
+				}
+				finally {
+					ctx.restore();
+				}
 			}
 			else {
 				annot.DrawFromStream(oGraphicsPDF);

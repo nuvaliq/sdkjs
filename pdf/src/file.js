@@ -156,6 +156,13 @@
         return this.fontsGidsMaps[fontName];
     };
 
+    // Bounds for every page raster, checked before the engine is called. The engine keeps the pixels in a Wasm
+    // heap of at most 2 GB, Chrome and Safari fill a canvas of at most 2^28 pixels and sides up to 32767 work
+    // everywhere, so a raster stays within half the smallest canvas area.
+    CFile.prototype.maxPageRasterSide = 32767;
+    CFile.prototype.maxPageRasterPixels = 128 * 1024 * 1024;
+
+    // The image keeps the requested size in requestWidth and requestHeight and is stretched to it when shown.
     CFile.prototype.getPage = function(pageIndex, width, height, isNoUseCacheManager, backgroundColor)
     {
         this.pageRenderFailed = false;
@@ -166,6 +173,14 @@
 
         if (!width) width = this.pages[pageIndex].W;
         if (!height) height = this.pages[pageIndex].H;
+
+        // A side that is not a positive finite number, such as a plugin size past the 32-bit range, cannot be
+        // drawn: fail before the engine.
+        if (!(width > 0 && height > 0 && isFinite(width) && isFinite(height)))
+        {
+            this.pageRenderFailed = true;
+            return null;
+        }
 
         var requestW = width;
         var requestH = height;
@@ -183,12 +198,25 @@
             }
         }
 
+        // The engine guard keeps a failure under the size sent before these bounds, so different requests that
+        // share a bounded size are told apart as before.
+        var failureWidth = width;
+        var failureHeight = height;
+        var maxSide = this.maxPageRasterSide;
+        var maxArea = this.maxPageRasterPixels;
+        var scale = Math.min(1, maxSide / Math.max(width, height), Math.sqrt(maxArea / width / height));
+        if (scale < 1)
+        {
+            width = Math.max(1, Math.floor(width * scale));
+            height = Math.max(1, Math.floor(height * scale));
+        }
+
         var t0 = performance.now();
-        var pixels = this.nativeFile["getPagePixmap"](pageIndex, width, height, backgroundColor);
+        var pixels = this.nativeFile["getPagePixmap"](pageIndex, width, height, backgroundColor, failureWidth, failureHeight);
         if (!pixels)
         {
             this.pageRenderFailed = !!(this.nativeFile["hasDrawingFailure"] &&
-                this.nativeFile["hasDrawingFailure"]("getPagePixmap", pageIndex, width, height));
+                this.nativeFile["hasDrawingFailure"]("getPagePixmap", pageIndex, failureWidth, failureHeight));
             return null;
         }
 
@@ -2093,6 +2121,9 @@ void main() {\n\
         nativeFile["isDrawingGuarded"] = true;
 
         var maxPageTrapsPerMethod = 2;
+        // From 2^29 pixels the RGBA buffer does not fit the 2 GB engine heap, and the engine returns no page
+        // image without a crash.
+        var engineEmptyPagePixels = 512 * 1024 * 1024;
         var reportsCount = 0;
         var emptyResults = {
             "getPagePixmap": function() { return null; },
@@ -2167,6 +2198,14 @@ void main() {\n\
                 transientFailure = null;
                 var originIndex = getFailurePage(name, page);
                 var objectId, appearance;
+                // A bounded page raster is keyed by the size requested before the bounds. Separate variables:
+                // in sloppy mode an assignment to a parameter also changes arguments.
+                var keyWidth = width, keyHeight = height;
+                if (name === "getPagePixmap" && arguments[4] !== undefined)
+                {
+                    keyWidth = arguments[4];
+                    keyHeight = arguments[5];
+                }
                 if (name === "getAnnotationsAP")
                     objectId = arguments[4];
                 else if (name === "getButtonIcons") {
@@ -2175,7 +2214,7 @@ void main() {\n\
                 }
                 var methods = pageFailures.get(originIndex);
                 var calls = methods && methods.get(name);
-                var key = calls && getCallKey(width, height, objectId, appearance);
+                var key = calls && getCallKey(keyWidth, keyHeight, objectId, appearance);
                 if (hasDrawingFailure(calls, key))
                     return emptyResults[name]();
 
@@ -2191,8 +2230,12 @@ void main() {\n\
                 catch (e)
                 {
                     var engineCrash = isEngineCrash(e);
-                    key = key || getCallKey(width, height, objectId, appearance);
-                    if (engineCrash)
+                    key = key || getCallKey(keyWidth, keyHeight, objectId, appearance);
+                    // A bounded page raster requested at that size or larger would not crash the engine without
+                    // the bounds, so its crash is not kept and does not count towards locking the page.
+                    var keepFailure = engineCrash &&
+                        !(name === "getPagePixmap" && keyWidth * keyHeight >= engineEmptyPagePixels);
+                    if (keepFailure)
                     {
                         if (!methods)
                         {
@@ -2240,13 +2283,14 @@ void main() {\n\
                     {
                         try
                         {
-                            onFailure(engineCrash && calls.size === maxPageTrapsPerMethod);
+                            onFailure(keepFailure && calls.size === maxPageTrapsPerMethod);
                         }
                         catch (warningError)
                         {
                         }
                     }
-                    transientFailure = engineCrash ? null : { name: name, page: originIndex, key: key };
+                    // A failure that is not kept is still reported to the caller of this call.
+                    transientFailure = keepFailure ? null : { name: name, page: originIndex, key: key };
                     return emptyResults[name]();
                 }
                 finally

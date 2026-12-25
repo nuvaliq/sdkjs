@@ -48,6 +48,7 @@ function (window, undefined) {
 	const CChangesDrawingsLong = AscDFH.CChangesDrawingsLong;
 	const CChangesDrawingsString = AscDFH.CChangesDrawingsString;
 	const CChangesDrawingsContent = AscDFH.CChangesDrawingsContent;
+	const CChangesDrawingsContentLong = AscDFH.CChangesDrawingsContentLong;
 	const CChangesDrawingsObject = AscDFH.CChangesDrawingsObject;
 	const CChangesDrawingsObjectNoId = AscDFH.CChangesDrawingsObjectNoId;
 	const CChangesDrawingsDouble2 = AscDFH.CChangesDrawingsDouble2;
@@ -3278,8 +3279,8 @@ function (window, undefined) {
 	AscDFH.changesFactory[AscDFH.historyitem_Series_SetFormatIdx] = window['AscDFH'].CChangesDrawingsLong;
 	AscDFH.changesFactory[AscDFH.historyitem_Series_AddDataPt] = window['AscDFH'].CChangesDrawingsContent;
 	AscDFH.changesFactory[AscDFH.historyitem_Series_RemoveDataPt] = window['AscDFH'].CChangesDrawingsContent;
-	AscDFH.changesFactory[AscDFH.historyitem_Series_AddAxisId] = window['AscDFH'].CChangesDrawingsContent;
-	AscDFH.changesFactory[AscDFH.historyitem_Series_RemoveAxisId] = window['AscDFH'].CChangesDrawingsContent;
+	AscDFH.changesFactory[AscDFH.historyitem_Series_AddAxisId] = window['AscDFH'].CChangesDrawingsContentLong;
+	AscDFH.changesFactory[AscDFH.historyitem_Series_RemoveAxisId] = window['AscDFH'].CChangesDrawingsContentLong;
 
 	function CSeries() {
 		AscFormat.CSeriesBase.call(this);
@@ -3330,7 +3331,7 @@ function (window, undefined) {
 		}
 		if (this.axisId) {
 			for (let i = 0; i < this.axisId.length; i++) {
-				oCopy.addAxisId(this.axisId[i].createDuplicate(), i);
+				oCopy.addAxisId(this.axisId[i], i);
 			}
 		}
 		oCopy.setHidden(this.hidden);
@@ -3384,14 +3385,14 @@ function (window, undefined) {
 			pos = idx;
 		else
 			pos = this.axisId.length;
-		History.CanAddChanges() && History.Add(new CChangesDrawingsContent(this, AscDFH.historyitem_Series_AddAxisId, pos, [pr], true));
+		History.CanAddChanges() && History.Add(new CChangesDrawingsContentLong(this, AscDFH.historyitem_Series_AddAxisId, pos, [pr], true));
 		this.axisId.splice(pos, 0, pr);
 		this.setParentToChild(pr);
 	};
 	CSeries.prototype.removeAxisIdByPos = function (pos) {
 		if (this.axisId[pos]) {
 			let axisId = this.axisId.splice(pos, 1)[0];
-			History.CanAddChanges() && History.Add(new CChangesDrawingsContent(this, AscDFH.historyitem_Series_RemoveAxisId, pos, [axisId], false));
+			History.CanAddChanges() && History.Add(new CChangesDrawingsContentLong(this, AscDFH.historyitem_Series_RemoveAxisId, pos, [axisId], false));
 		}
 	};
 	CSeries.prototype.setLayoutId = function (pr) {
